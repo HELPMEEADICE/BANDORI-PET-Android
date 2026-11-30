@@ -80,6 +80,8 @@ pub const GL_NO_ERROR: GLenum = 0;
 pub const GL_STENCIL_TEST: GLenum = 0x0B90;
 
 const ANDROID_LOG_ERROR: c_int = 6;
+#[cfg(target_os = "android")]
+const ANDROID_LOG_INFO: c_int = 4;
 const WINDOW_FORMAT_RGBA_8888: c_int = 1;
 
 #[link(name = "android")]
@@ -238,8 +240,8 @@ unsafe extern "C" {
 #[cfg(target_os = "android")]
 pub struct NativeWindow(*mut ANativeWindow);
 
-// The Android NDK grants the native window its own reference. JNI callers may update its
-// buffer geometry while the render thread owns EGL; the last Arc releases it after shutdown.
+// The Android NDK grants the native window its own reference. The render thread owns
+// its buffer geometry, and the last Arc releases it after the backend has shut down.
 #[cfg(target_os = "android")]
 unsafe impl Send for NativeWindow {}
 #[cfg(target_os = "android")]
@@ -273,6 +275,19 @@ impl NativeWindow {
 }
 
 #[cfg(target_os = "android")]
+impl raw_window_handle::HasWindowHandle for NativeWindow {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let pointer =
+            ptr::NonNull::new(self.0.cast()).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let handle = raw_window_handle::AndroidNdkWindowHandle::new(pointer);
+        // The window reference lives as long as this borrow of NativeWindow.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(handle.into()) })
+    }
+}
+
+#[cfg(target_os = "android")]
 impl Drop for NativeWindow {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -284,11 +299,21 @@ impl Drop for NativeWindow {
 
 #[cfg(target_os = "android")]
 pub fn log_error(message: &str) {
+    log(ANDROID_LOG_ERROR, message);
+}
+
+#[cfg(target_os = "android")]
+pub fn log_info(message: &str) {
+    log(ANDROID_LOG_INFO, message);
+}
+
+#[cfg(target_os = "android")]
+fn log(priority: c_int, message: &str) {
     let tag = c"BandoriPet";
     let cleaned = message.replace('\0', "�");
     if let Ok(text) = CString::new(cleaned) {
         unsafe {
-            __android_log_write(ANDROID_LOG_ERROR, tag.as_ptr(), text.as_ptr());
+            __android_log_write(priority, tag.as_ptr(), text.as_ptr());
         }
     }
 }

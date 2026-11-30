@@ -14,6 +14,17 @@ jni = { version = "0.21.1", default-features = false }
 neocari = { git = "https://github.com/HELPMEEADICE/Neocari", default-features = false }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
 [profile.release]
 opt-level = "s"
 lto = "fat"

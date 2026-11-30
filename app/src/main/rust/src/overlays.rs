@@ -235,24 +235,7 @@ impl BackgroundRenderer {
         }
         self.ensure_program()?;
 
-        let surface_aspect = surface_width.max(1) as f32 / surface_height.max(1) as f32;
-        let image_aspect = self.width.max(1) as f32 / self.height.max(1) as f32;
-        let (mut u0, mut u1, mut v0, mut v1) = (0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32);
-        if image_aspect > surface_aspect {
-            let visible_width = surface_aspect / image_aspect;
-            let inset = (1.0 - visible_width) * 0.5;
-            u0 = inset;
-            u1 = 1.0 - inset;
-        } else if image_aspect < surface_aspect {
-            let visible_height = image_aspect / surface_aspect;
-            let inset = (1.0 - visible_height) * 0.5;
-            v0 = inset;
-            v1 = 1.0 - inset;
-        }
-
-        let vertices = [
-            -1.0_f32, -1.0, u0, v1, 1.0, -1.0, u1, v1, -1.0, 1.0, u0, v0, 1.0, 1.0, u1, v0,
-        ];
+        let vertices = background_vertices(surface_width, surface_height, self.width, self.height);
         unsafe {
             ffi::glDisable(ffi::GL_DEPTH_TEST);
             ffi::glDisable(ffi::GL_CULL_FACE);
@@ -362,12 +345,7 @@ impl FpsRenderer {
 
         let width = surface_width.max(1);
         let height = surface_height.max(1);
-        let cell_size = (width as f32 / 46.0)
-            .min(height as f32 / 32.0)
-            .clamp(3.0, 7.0);
-        let text = format!("FPS {}", fps.clamp(0, 999));
-        let mut vertices = Vec::with_capacity(text.len() * 7 * 5 * 12);
-        append_fps_text(&mut vertices, &text, width, height, cell_size);
+        let vertices = fps_vertices(fps, width, height);
         if vertices.is_empty() {
             return Ok(());
         }
@@ -422,6 +400,32 @@ impl Drop for FpsRenderer {
             }
         }
     }
+}
+
+pub fn background_vertices(
+    width: i32,
+    height: i32,
+    image_width: i32,
+    image_height: i32,
+) -> [f32; 16] {
+    let surface_aspect = width.max(1) as f32 / height.max(1) as f32;
+    let image_aspect = image_width.max(1) as f32 / image_height.max(1) as f32;
+    let u0 = (1.0 - surface_aspect / image_aspect).max(0.0) * 0.5;
+    let v0 = (1.0 - image_aspect / surface_aspect).max(0.0) * 0.5;
+    let (u1, v1) = (1.0 - u0, 1.0 - v0);
+    [
+        -1.0, -1.0, u0, v1, 1.0, -1.0, u1, v1, -1.0, 1.0, u0, v0, 1.0, 1.0, u1, v0,
+    ]
+}
+
+pub fn fps_vertices(fps: i32, width: i32, height: i32) -> Vec<f32> {
+    let cell_size = (width as f32 / 46.0)
+        .min(height as f32 / 32.0)
+        .clamp(3.0, 7.0);
+    let text = format!("FPS {}", fps.clamp(0, 999));
+    let mut vertices = Vec::with_capacity(text.len() * 7 * 5 * 12);
+    append_fps_text(&mut vertices, &text, width, height, cell_size);
+    vertices
 }
 
 fn fps_glyph(character: char) -> Option<&'static [u8; 7]> {
