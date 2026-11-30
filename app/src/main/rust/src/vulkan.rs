@@ -374,7 +374,7 @@ impl Painter {
             let vertices: Vec<_> = [(3.0 / width as f32, -3.0 / height as f32), (0.0, 0.0)]
                 .into_iter()
                 .flat_map(|(dx, dy)| {
-                    points.chunks_exact(2).map(move |xy| Vertex {
+                    points.as_chunks::<2>().0.iter().map(move |xy| Vertex {
                         position: [xy[0] + dx, xy[1] + dy],
                         uv: [0.0; 2],
                     })
@@ -783,6 +783,6 @@ mod tests {
         let rgba = render_pixels(&mut painter, [64, 128], None, Some(60));
         near(pixel(&rgba, 64, 63, 0), [255, 0, 0, 255]);
         near(pixel(&rgba, 64, 63, 127), [0, 0, 255, 255]);
-        assert!(rgba.chunks_exact(4).any(|pixel| pixel[1] > 200));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 200));
     }
 }

@@ -485,7 +485,7 @@ fn report_result(shared: &SharedState, result: Result<(), String>) {
 
 enum Backend {
     Vulkan(Box<VulkanSurface>),
-    Gles(GlesSurface),
+    Gles(Box<GlesSurface>),
 }
 
 struct GlesSurface {
@@ -512,7 +512,7 @@ impl Backend {
                 window.set_buffers_geometry(width, height);
                 let egl = EglSession::create(window, vsync)?;
                 ffi::log_info(&format!("Live2D 后端: OpenGL ES 2.0 ({reason})"));
-                Ok(Self::Gles(GlesSurface {
+                Ok(Self::Gles(Box::new(GlesSurface {
                     model: None,
                     background: BackgroundRenderer::default(),
                     fps: FpsRenderer::default(),
@@ -520,7 +520,7 @@ impl Backend {
                     window: Arc::clone(window),
                     size: [width, height],
                     vsync,
-                }))
+                })))
             }
         }
     }
