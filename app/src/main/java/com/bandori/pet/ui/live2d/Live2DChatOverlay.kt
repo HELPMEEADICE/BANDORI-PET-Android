@@ -29,8 +29,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.ArrowBack
@@ -40,15 +38,11 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Send
-import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,8 +66,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,7 +97,7 @@ fun Live2DChatOverlay(
     val hostView = LocalView.current
     val focusManager = LocalFocusManager.current
     val settings = remember { LlmSettings.load(context.applicationContext) }
-    val input = remember(model.characterId) { mutableStateOf("") }
+    val input = remember(model.characterId) { mutableStateOf(TextFieldValue()) }
     var showingHistory by remember(model.characterId) { mutableStateOf(false) }
     var pendingDelete by remember(model.characterId) { mutableStateOf<ChatConversationSummary?>(null) }
     var overlayBottomOnScreenPx by remember { mutableStateOf(0f) }
@@ -204,18 +200,19 @@ fun Live2DChatOverlay(
                                 model = model,
                                 viewModel = viewModel,
                                 settings = settings,
+                                expanded = expanded,
                                 compactForIme = compactForIme,
                                 input = input,
                                 showingHistory = showingHistory,
                                 onHistoryRequest = { showingHistory = true },
                                 onHistoryBack = { showingHistory = false },
                                 onNewConversation = {
-                                    input.value = ""
+                                    input.value = TextFieldValue()
                                     viewModel.startNewConversation(model.characterId)
                                     showingHistory = false
                                 },
                                 onConversationSelected = { conversationId ->
-                                    input.value = ""
+                                    input.value = TextFieldValue()
                                     viewModel.selectConversation(model.characterId, conversationId)
                                     showingHistory = false
                                 },
@@ -261,8 +258,9 @@ private fun ChatPanelContent(
     model: ModelChoice,
     viewModel: Live2DChatViewModel,
     settings: LlmSettings,
+    expanded: Boolean,
     compactForIme: Boolean,
-    input: MutableState<String>,
+    input: MutableState<TextFieldValue>,
     showingHistory: Boolean,
     onHistoryRequest: () -> Unit,
     onHistoryBack: () -> Unit,
@@ -393,45 +391,27 @@ private fun ChatPanelContent(
                     }
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                OutlinedTextField(
-                    value = input.value,
-                    onValueChange = { input.value = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text(I18n.t("chat_input_hint")) },
-                    maxLines = if (compactForIme) 1 else 4,
-                    enabled = !state.isGenerating && companionCanSend(state),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = {
-                        val message = input.value
-                        if (message.isNotBlank()) {
-                            if (viewModel.send(model, message)) input.value = ""
-                        }
-                    }),
-                    shape = RoundedCornerShape(22.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                FilledIconButton(
-                    onClick = {
-                        val message = input.value
-                        if (state.isGenerating) {
-                            viewModel.stop()
-                        } else if (message.isNotBlank()) {
-                            if (viewModel.send(model, message)) input.value = ""
-                        }
-                    },
-                    enabled = state.isGenerating || (input.value.isNotBlank() && companionCanSend(state)),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        if (state.isGenerating) Icons.Outlined.Stop else Icons.Outlined.Send,
-                        contentDescription = I18n.t(if (state.isGenerating) "chat_stop" else "chat_send"),
-                    )
+            val canEdit = !state.isGenerating && companionCanSend(state)
+            val voiceInput = if (expanded) {
+                key(model.characterId, state.backendMode, state.characterId, state.conversationId) {
+                    rememberChatVoiceInput { transcript ->
+                        val message = appendVoiceTranscript(input.value.text, transcript)
+                        input.value = TextFieldValue(message, selection = TextRange(message.length))
+                    }
                 }
+            } else {
+                null
             }
+            ChatComposer(
+                draft = input.value,
+                onDraftChange = { input.value = it },
+                voiceInput = voiceInput,
+                compactForIme = compactForIme,
+                canEdit = canEdit,
+                generating = state.isGenerating,
+                onSend = { if (viewModel.send(model, input.value.text)) input.value = TextFieldValue() },
+                onStopGeneration = viewModel::stop,
+            )
         }
     }
 }
