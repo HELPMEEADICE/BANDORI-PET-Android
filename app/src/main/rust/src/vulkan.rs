@@ -132,16 +132,16 @@ impl Painter {
                     entry_point: Some("vertex"),
                     compilation_options: Default::default(),
                     buffers: &[
-                        VertexBufferLayout {
+                        Some(VertexBufferLayout {
                             array_stride: size_of::<Vertex>() as u64,
                             step_mode: VertexStepMode::Vertex,
                             attributes: &vertex_attr_array![0 => Float32x2, 1 => Float32x2],
-                        },
-                        VertexBufferLayout {
+                        }),
+                        Some(VertexBufferLayout {
                             array_stride: size_of::<Material>() as u64,
                             step_mode: VertexStepMode::Instance,
                             attributes: &vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Uint32],
-                        },
+                        }),
                     ],
                 },
                 primitive: Default::default(),
@@ -711,6 +711,7 @@ mod tests {
         receiver.recv().unwrap().unwrap();
         slice
             .get_mapped_range()
+            .unwrap()
             .chunks_exact(stride as usize)
             .flat_map(|row| row[..(width * 4) as usize].iter().copied())
             .collect()
