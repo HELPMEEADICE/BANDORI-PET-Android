@@ -89,6 +89,7 @@ internal fun ChatVoiceInputButton(enabled: Boolean, onTranscript: (String) -> Un
             focusManager.clearFocus()
             when {
                 !SpeechRecognizer.isRecognitionAvailable(context) -> voiceInput.showError("chat_voice_unavailable")
+
                 ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> {
                     voiceInput.start()
                 }
@@ -124,6 +125,7 @@ private fun VoiceInputDialog(voiceInput: VoiceInput) {
                     Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
                         when (currentPhase) {
                             VoiceInputPhase.Listening -> VoiceWaveform(voiceInput.level)
+
                             VoiceInputPhase.Preparing, VoiceInputPhase.Processing -> CircularProgressIndicator(
                                 modifier = Modifier.size(24.dp),
                                 strokeWidth = 2.dp,
