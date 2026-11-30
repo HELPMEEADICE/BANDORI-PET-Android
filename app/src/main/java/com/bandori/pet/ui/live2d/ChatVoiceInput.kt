@@ -8,33 +8,39 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,14 +48,22 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -57,12 +71,135 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import com.bandori.pet.I18n
 import java.util.Locale
 
+private val ChatInputCornerRadius = 22.dp
+
 @Composable
-internal fun ChatVoiceInputButton(enabled: Boolean, onTranscript: (String) -> Unit) {
+internal fun rememberChatVoiceInput(onTranscript: (String) -> Unit): ChatVoiceInput {
     val context = LocalContext.current.applicationContext
-    val focusManager = LocalFocusManager.current
     val currentOnTranscript by rememberUpdatedState(onTranscript)
-    val voiceInput = remember(context) { VoiceInput(context) { currentOnTranscript(it) } }
+    val voiceInput = remember(context) { ChatVoiceInput(context) { currentOnTranscript(it) } }
+
+    DisposableEffect(voiceInput) {
+        onDispose { voiceInput.cancel() }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { voiceInput.cancel() }
+    return voiceInput
+}
+
+@Composable
+internal fun ChatComposer(
+    draft: TextFieldValue,
+    onDraftChange: (TextFieldValue) -> Unit,
+    voiceInput: ChatVoiceInput?,
+    compactForIme: Boolean,
+    canEdit: Boolean,
+    generating: Boolean,
+    onSend: () -> Unit,
+    onStopGeneration: () -> Unit,
+) {
+    val phase = voiceInput?.phase
+    val voiceActive = phase != null
+    val status = phase?.let { I18n.t(it.statusKey) }
+    val voiceError = voiceInput?.errorKey?.let { I18n.t(it) }
+    val canSendDraft = canEdit && !voiceActive && draft.text.isNotBlank()
+    val displayedDraft = if (voiceActive) {
+        val preview = appendVoiceTranscript(draft.text, voiceInput?.partialText.orEmpty())
+        TextFieldValue(preview, selection = TextRange(preview.length))
+    } else {
+        draft
+    }
+
+    BackHandler(enabled = voiceActive) { voiceInput?.cancel() }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            OutlinedTextField(
+                value = displayedDraft,
+                onValueChange = {
+                    if (voiceInput?.phase == null) {
+                        if (it.text != draft.text && voiceError != null) voiceInput?.cancel()
+                        onDraftChange(it)
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .voiceHalo(voiceInput)
+                    .semantics { if (status != null) stateDescription = status },
+                placeholder = {
+                    Text(status ?: I18n.t("chat_input_hint"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+                trailingIcon = {
+                    if (voiceInput != null) {
+                        key(voiceInput) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (voiceActive) {
+                                    IconButton(onClick = voiceInput::cancel) {
+                                        Icon(Icons.Outlined.Close, contentDescription = I18n.t("chat_voice_cancel"))
+                                    }
+                                }
+                                ChatMicrophoneButton(voiceInput, enabled = canEdit)
+                            }
+                        }
+                    }
+                },
+                maxLines = if (compactForIme) 1 else 4,
+                enabled = canEdit,
+                readOnly = voiceActive,
+                isError = voiceError != null,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = {
+                    if (canSendDraft && voiceInput?.phase == null) onSend()
+                }),
+                shape = RoundedCornerShape(ChatInputCornerRadius),
+                colors = if (voiceActive) {
+                    OutlinedTextFieldDefaults.colors(
+                        unfocusedBorderColor = MaterialTheme.colorScheme.primary,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    )
+                } else {
+                    OutlinedTextFieldDefaults.colors()
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            FilledIconButton(
+                onClick = {
+                    if (generating) {
+                        onStopGeneration()
+                    } else if (canSendDraft && voiceInput?.phase == null) {
+                        onSend()
+                    }
+                },
+                enabled = generating || canSendDraft,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    if (generating) Icons.Outlined.Stop else Icons.Outlined.Send,
+                    contentDescription = I18n.t(if (generating) "chat_stop" else "chat_send"),
+                )
+            }
+        }
+        if (voiceError != null && !compactForIme) {
+            Text(
+                text = voiceError,
+                modifier = Modifier
+                    .padding(start = 16.dp, end = 16.dp, top = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatMicrophoneButton(voiceInput: ChatVoiceInput, enabled: Boolean) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val phase = voiceInput.phase
     var requestingPermission by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (requestingPermission && enabled) {
@@ -71,10 +208,6 @@ internal fun ChatVoiceInputButton(enabled: Boolean, onTranscript: (String) -> Un
         requestingPermission = false
     }
 
-    DisposableEffect(voiceInput) {
-        onDispose { voiceInput.cancel() }
-    }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { voiceInput.cancel() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { requestingPermission = false }
     LaunchedEffect(enabled) {
         if (!enabled) {
@@ -84,123 +217,96 @@ internal fun ChatVoiceInputButton(enabled: Boolean, onTranscript: (String) -> Un
     }
 
     IconButton(
-        enabled = enabled && !requestingPermission,
+        enabled = enabled && !requestingPermission && (phase == null || phase == VoiceInputPhase.Listening),
         onClick = {
-            focusManager.clearFocus()
-            when {
-                !SpeechRecognizer.isRecognitionAvailable(context) -> voiceInput.showError("chat_voice_unavailable")
+            if (voiceInput.phase == VoiceInputPhase.Listening) {
+                voiceInput.finish()
+            } else if (voiceInput.phase == null) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+                when {
+                    !SpeechRecognizer.isRecognitionAvailable(context) -> voiceInput.showError("chat_voice_unavailable")
 
-                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> {
-                    voiceInput.start()
-                }
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> {
+                        voiceInput.start()
+                    }
 
-                else -> {
-                    requestingPermission = true
-                    permission.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
-        },
-    ) {
-        Icon(Icons.Outlined.Mic, contentDescription = I18n.t("chat_voice_input"))
-    }
-
-    if (voiceInput.phase != null || voiceInput.errorKey != null) {
-        VoiceInputDialog(voiceInput)
-    }
-}
-
-@Composable
-private fun VoiceInputDialog(voiceInput: VoiceInput) {
-    val phase = voiceInput.phase
-    val error = voiceInput.errorKey
-    AlertDialog(
-        onDismissRequest = voiceInput::cancel,
-        icon = {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ) {
-                Crossfade(targetState = phase, label = "voiceInputIndicator") { currentPhase ->
-                    Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
-                        when (currentPhase) {
-                            VoiceInputPhase.Listening -> VoiceWaveform(voiceInput.level)
-
-                            VoiceInputPhase.Preparing, VoiceInputPhase.Processing -> CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.dp,
-                            )
-
-                            null -> Icon(Icons.Outlined.Mic, contentDescription = null)
-                        }
+                    else -> {
+                        requestingPermission = true
+                        permission.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 }
             }
         },
-        title = { Text(I18n.t("chat_voice_input")) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Crossfade(
-                    targetState = error ?: phase?.statusKey.orEmpty(),
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    label = "voiceInputStatus",
-                ) { statusKey ->
-                    Text(I18n.t(statusKey))
-                }
-                if (voiceInput.partialText.isNotEmpty()) {
-                    Text(
-                        text = voiceInput.partialText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = error != null || phase == VoiceInputPhase.Listening,
-                onClick = { if (error != null) voiceInput.cancel() else voiceInput.finish() },
-            ) {
-                Text(I18n.t(if (error != null) "confirm" else "chat_voice_finish"))
-            }
-        },
-        dismissButton = {
-            if (error == null) {
-                TextButton(onClick = voiceInput::cancel) { Text(I18n.t("cancel")) }
-            }
-        },
-    )
-}
+    ) {
+        when (phase) {
+            null -> Icon(Icons.Outlined.Mic, contentDescription = I18n.t("chat_voice_input"))
 
-@Composable
-private fun VoiceWaveform(amplitude: Float) {
-    val level by animateFloatAsState(amplitude, tween(durationMillis = 120), label = "voiceInputLevel")
-    val color = MaterialTheme.colorScheme.onSecondaryContainer
-    Canvas(Modifier.size(width = 32.dp, height = 24.dp)) {
-        val barWidth = 3.dp.toPx()
-        val barSpacing = 6.dp.toPx()
-        for (index in -2..2) {
-            val barHeight = 4.dp.toPx() + level * (size.height - 4.dp.toPx()) * (1f - kotlin.math.abs(index) * 0.25f)
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(center.x + index * barSpacing - barWidth / 2, center.y - barHeight / 2),
-                size = Size(barWidth, barHeight),
-                cornerRadius = CornerRadius(barWidth / 2),
+            VoiceInputPhase.Listening -> Icon(
+                Icons.Outlined.Stop,
+                contentDescription = I18n.t("chat_voice_finish"),
+                tint = MaterialTheme.colorScheme.primary,
+            )
+
+            VoiceInputPhase.Preparing, VoiceInputPhase.Processing -> CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
             )
         }
     }
 }
 
-private enum class VoiceInputPhase(val statusKey: String) {
+@Composable
+private fun Modifier.voiceHalo(voiceInput: ChatVoiceInput?): Modifier {
+    val phase = voiceInput?.phase
+    val listening = phase == VoiceInputPhase.Listening
+    val intensity by animateFloatAsState(
+        targetValue = when {
+            listening -> 1f
+            phase != null -> 0.55f
+            else -> 0f
+        },
+        animationSpec = tween(durationMillis = 200),
+        label = "voiceHaloIntensity",
+    )
+    val level by animateFloatAsState(
+        targetValue = if (listening) voiceInput?.level ?: 0f else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "voiceHaloLevel",
+    )
+    val color = MaterialTheme.colorScheme.primary
+    return drawBehind {
+        if (intensity <= 0f) return@drawBehind
+        val spread = (3f + 5f * level).dp.toPx()
+        val opacity = intensity * (0.20f + 0.25f * level)
+        val radius = ChatInputCornerRadius.toPx()
+        for (band in 8 downTo 1) {
+            val fraction = band / 8f
+            val outset = spread * fraction
+            drawRoundRect(
+                color = color.copy(alpha = opacity * (1f - 0.94f * fraction)),
+                topLeft = Offset(-outset, -outset),
+                size = Size(size.width + 2 * outset, size.height + 2 * outset),
+                cornerRadius = CornerRadius(radius + outset),
+                style = Stroke(width = spread / 3f),
+            )
+        }
+    }
+}
+
+internal fun appendVoiceTranscript(draft: String, transcript: String): String {
+    if (transcript.isEmpty()) return draft
+    val separator = if (draft.isNotEmpty() && !draft.last().isWhitespace()) " " else ""
+    return draft + separator + transcript
+}
+
+internal enum class VoiceInputPhase(val statusKey: String) {
     Preparing("chat_voice_preparing"),
     Listening("chat_voice_listening"),
     Processing("chat_voice_processing"),
 }
 
-private class VoiceInput(private val context: Context, private val onTranscript: (String) -> Unit) {
+internal class ChatVoiceInput(private val context: Context, private val onTranscript: (String) -> Unit) {
     private var recognizer: SpeechRecognizer? = null
     var phase by mutableStateOf<VoiceInputPhase?>(null)
         private set
@@ -265,7 +371,7 @@ private class VoiceInput(private val context: Context, private val onTranscript:
         override fun onBeginningOfSpeech() = Unit
 
         override fun onRmsChanged(rmsdB: Float) {
-            if (recognizer === session && rmsdB.isFinite()) level = (rmsdB / 12f).coerceIn(0f, 1f)
+            if (recognizer === session && rmsdB.isFinite()) level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
 
         override fun onBufferReceived(buffer: ByteArray?) = Unit
