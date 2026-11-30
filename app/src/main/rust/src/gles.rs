@@ -435,7 +435,7 @@ impl Drop for ModelRenderer {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use neocari::moc3::Moc3DrawableVertex;
     static EGL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -539,7 +539,7 @@ mod tests {
         }
     }
 
-    fn quad(
+    pub(crate) fn quad(
         texture: i32,
         flags: u8,
         opacity: f32,
@@ -590,7 +590,7 @@ mod tests {
         pixel
     }
 
-    fn near(actual: [u8; 4], expected: [u8; 4]) {
+    pub(crate) fn near(actual: [u8; 4], expected: [u8; 4]) {
         for (a, e) in actual.into_iter().zip(expected) {
             assert!(
                 a.abs_diff(e) <= 2,

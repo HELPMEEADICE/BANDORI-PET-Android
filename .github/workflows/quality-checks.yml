@@ -94,13 +94,14 @@ jobs:
           python scripts/fetch_render_fixture.py "$RUNNER_TEMP/moc2-fixture"
           echo "NEOCARI_TEST_MODEL2=$RUNNER_TEMP/moc2-fixture/kasumi2.model.json" >> "$GITHUB_ENV"
 
-      - name: Install Mesa for offscreen GLES regression tests
-        run: sudo apt-get update && sudo apt-get install --yes libegl1-mesa-dev libgles2-mesa-dev
+      - name: Install Mesa for offscreen Vulkan and GLES regression tests
+        run: sudo apt-get update && sudo apt-get install --yes libegl1-mesa-dev libgles2-mesa-dev mesa-vulkan-drivers
 
       - name: Run runtime regression tests
         env:
           EGL_PLATFORM: surfaceless
           LIBGL_ALWAYS_SOFTWARE: "true"
+          VK_LOADER_DRIVERS_SELECT: lvp_icd*.json
         run: cargo test --manifest-path app/src/main/rust/Cargo.toml --locked -- --include-ignored
 
       - name: Run Clippy

@@ -6,11 +6,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use neocari::assets::DecodedTexture;
+use neocari::moc3::Moc3DrawableMesh;
+
 use crate::ffi;
 use crate::framing;
 use crate::gles::ModelRenderer;
 use crate::model::PetModel;
 use crate::overlays::{BackgroundRenderer, FpsRenderer};
+use crate::vulkan_surface::{VulkanInitError, VulkanSurface};
 
 const GAZE_FOLLOW_EASING_PER_SECOND: f32 = 8.0;
 
@@ -52,7 +56,6 @@ struct ControlState {
     fps_limit: i32,
     vsync_enabled: bool,
     fps_display_enabled: bool,
-    pending_render_options: bool,
     pending_model: Option<ModelRequest>,
     pending_action: Option<String>,
     pending_background: Option<BackgroundRequest>,
@@ -89,7 +92,6 @@ impl ControlState {
             fps_limit: if fps_limit > 0 { fps_limit } else { 60 },
             vsync_enabled,
             fps_display_enabled: false,
-            pending_render_options: false,
             pending_model: None,
             pending_action: None,
             pending_background: None,
@@ -108,7 +110,6 @@ impl ControlState {
         let commands = FrameCommands {
             width: self.width,
             height: self.height,
-            should_update_render_options: self.pending_render_options,
             vsync_enabled: self.vsync_enabled,
             fps_display_enabled: self.fps_display_enabled,
             model: self.pending_model.take(),
@@ -121,7 +122,6 @@ impl ControlState {
             mouth_open: self.mouth_open,
             mouth_form: self.mouth_form,
         };
-        self.pending_render_options = false;
         self.pending_look_at = false;
         self.pending_transform = false;
         commands
@@ -131,7 +131,6 @@ impl ControlState {
 struct FrameCommands {
     width: i32,
     height: i32,
-    should_update_render_options: bool,
     vsync_enabled: bool,
     fps_display_enabled: bool,
     model: Option<ModelRequest>,
@@ -201,7 +200,6 @@ impl SharedState {
 
 pub struct RendererHandle {
     shared: Arc<SharedState>,
-    window: Arc<ffi::NativeWindow>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -216,19 +214,16 @@ impl RendererHandle {
     ) -> Result<Self, String> {
         let control = ControlState::new(width, height, fps_limit, vsync_enabled, render_scale);
         let window = Arc::new(window);
-        window.set_buffers_geometry(control.width, control.height);
         let shared = Arc::new(SharedState {
             control: Mutex::new(control),
             wake: Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
-        let thread_window = Arc::clone(&window);
         let render_thread = thread::Builder::new()
             .name("BandoriPet-Live2D".to_owned())
             .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    render_loop(&thread_shared, thread_window.as_ref())
-                }));
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| render_loop(&thread_shared, &window)));
                 if let Err(panic) = result {
                     thread_shared
                         .set_error(format!("Live2D 渲染线程异常: {}", panic_message(panic)));
@@ -239,25 +234,19 @@ impl RendererHandle {
 
         Ok(Self {
             shared,
-            window,
             render_thread: Mutex::new(Some(render_thread)),
         })
     }
 
     pub fn resize(&self, width: i32, height: i32) {
-        let (render_width, render_height) = {
-            let mut state = lock_unpoisoned(&self.shared.control);
-            state.surface_width = width.max(1);
-            state.surface_height = height.max(1);
-            (state.width, state.height) = render_size(
-                state.surface_width,
-                state.surface_height,
-                state.render_scale,
-            );
-            (state.width, state.height)
-        };
-        self.window
-            .set_buffers_geometry(render_width, render_height);
+        let mut state = lock_unpoisoned(&self.shared.control);
+        state.surface_width = width.max(1);
+        state.surface_height = height.max(1);
+        (state.width, state.height) = render_size(
+            state.surface_width,
+            state.surface_height,
+            state.render_scale,
+        );
     }
 
     pub fn load_model(&self, path: String, resources: HashMap<String, Vec<u8>>) {
@@ -270,7 +259,6 @@ impl RendererHandle {
         let mut state = lock_unpoisoned(&self.shared.control);
         state.fps_limit = if fps_limit > 0 { fps_limit } else { 60 };
         state.vsync_enabled = vsync_enabled;
-        state.pending_render_options = true;
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -279,18 +267,13 @@ impl RendererHandle {
     }
 
     pub fn set_render_scale(&self, scale: f32) {
-        let (render_width, render_height) = {
-            let mut state = lock_unpoisoned(&self.shared.control);
-            state.render_scale = scale.clamp(0.5, 2.0);
-            (state.width, state.height) = render_size(
-                state.surface_width,
-                state.surface_height,
-                state.render_scale,
-            );
-            (state.width, state.height)
-        };
-        self.window
-            .set_buffers_geometry(render_width, render_height);
+        let mut state = lock_unpoisoned(&self.shared.control);
+        state.render_scale = scale.clamp(0.5, 2.0);
+        (state.width, state.height) = render_size(
+            state.surface_width,
+            state.surface_height,
+            state.render_scale,
+        );
     }
 
     pub fn set_fps_display_enabled(&self, enabled: bool) {
@@ -500,19 +483,137 @@ fn report_result(shared: &SharedState, result: Result<(), String>) {
     }
 }
 
-fn render_loop(shared: &Arc<SharedState>, window: &ffi::NativeWindow) {
-    let initial_vsync = lock_unpoisoned(&shared.control).vsync_enabled;
-    let egl = match EglSession::create(window, initial_vsync) {
-        Ok(egl) => egl,
+enum Backend {
+    Vulkan(Box<VulkanSurface>),
+    Gles(GlesSurface),
+}
+
+struct GlesSurface {
+    // GL resources must drop before EGL releases the current context.
+    model: Option<ModelRenderer>,
+    background: BackgroundRenderer,
+    fps: FpsRenderer,
+    egl: EglSession,
+    window: Arc<ffi::NativeWindow>,
+    size: [i32; 2],
+    vsync: bool,
+}
+
+impl Backend {
+    fn create(
+        window: &Arc<ffi::NativeWindow>,
+        [width, height]: [i32; 2],
+        vsync: bool,
+    ) -> Result<Self, String> {
+        match VulkanSurface::create(Arc::clone(window)) {
+            Ok(vulkan) => Ok(Self::Vulkan(Box::new(vulkan))),
+            Err(VulkanInitError::Failed(error)) => Err(error),
+            Err(VulkanInitError::Unsupported(reason)) => {
+                window.set_buffers_geometry(width, height);
+                let egl = EglSession::create(window, vsync)?;
+                ffi::log_info(&format!("Live2D 后端: OpenGL ES 2.0 ({reason})"));
+                Ok(Self::Gles(GlesSurface {
+                    model: None,
+                    background: BackgroundRenderer::default(),
+                    fps: FpsRenderer::default(),
+                    egl,
+                    window: Arc::clone(window),
+                    size: [width, height],
+                    vsync,
+                }))
+            }
+        }
+    }
+
+    fn clear_model(&mut self) {
+        match self {
+            Self::Vulkan(vulkan) => vulkan.clear_model(),
+            Self::Gles(gles) => gles.model = None,
+        }
+    }
+
+    fn load_model(
+        &mut self,
+        textures: Vec<DecodedTexture>,
+        meshes: &[Moc3DrawableMesh],
+    ) -> Result<(), String> {
+        match self {
+            Self::Vulkan(vulkan) => vulkan.load_model(textures, meshes),
+            Self::Gles(gles) => {
+                gles.model = Some(ModelRenderer::new(textures, meshes)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_background(&mut self, request: BackgroundRequest) -> Result<(), String> {
+        match self {
+            Self::Vulkan(vulkan) => {
+                vulkan.set_background(&request.pixels, request.width, request.height)
+            }
+            Self::Gles(gles) => {
+                gles.background
+                    .upload(&request.pixels, request.width, request.height);
+                Ok(())
+            }
+        }
+    }
+
+    fn draw(
+        &mut self,
+        shared: &SharedState,
+        size: [i32; 2],
+        vsync: bool,
+        model: Option<(&[Moc3DrawableMesh], [f32; 4])>,
+        fps: Option<i32>,
+    ) -> Result<bool, String> {
+        let [width, height] = size;
+        match self {
+            Self::Vulkan(vulkan) => vulkan.draw(size.map(|value| value as u32), vsync, model, fps),
+            Self::Gles(gles) => {
+                if gles.size != size {
+                    gles.window.set_buffers_geometry(width, height);
+                    gles.size = size;
+                }
+                if gles.vsync != vsync {
+                    gles.egl.set_vsync(vsync);
+                    gles.vsync = vsync;
+                }
+                unsafe {
+                    ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, 0);
+                    ffi::glViewport(0, 0, width, height);
+                    ffi::glClearColor(0.0, 0.0, 0.0, 0.0);
+                    ffi::glClear(ffi::GL_COLOR_BUFFER_BIT);
+                }
+                report_result(shared, gles.background.draw(width, height));
+                if let Some((gpu, (meshes, transform))) = gles.model.as_mut().zip(model) {
+                    report_result(shared, gpu.draw(meshes, transform, width, height));
+                }
+                if let Some(fps) = fps {
+                    report_result(shared, gles.fps.draw(true, fps, width, height));
+                }
+                if !gles.egl.swap_buffers() {
+                    return Err("EGL Surface 提交帧失败".into());
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
+    let (size, vsync) = {
+        let state = lock_unpoisoned(&shared.control);
+        ([state.width, state.height], state.vsync_enabled)
+    };
+    let mut backend = match Backend::create(window, size, vsync) {
+        Ok(backend) => backend,
         Err(error) => {
             shared.set_error(error);
             return;
         }
     };
-    // GL resources must be dropped before EGL releases the current context.
-    let mut model: Option<(PetModel, ModelRenderer)> = None;
-    let mut background = BackgroundRenderer::default();
-    let mut fps_renderer = FpsRenderer::default();
+    let mut model = None;
     let mut transform = (0.0, 0.0, 1.0);
     let mut previous_frame_start = Instant::now();
     let mut fps_sample_start = previous_frame_start;
@@ -535,11 +636,8 @@ fn render_loop(shared: &Arc<SharedState>, window: &ffi::NativeWindow) {
             .as_secs_f32()
             .clamp(0.0, 0.1);
         previous_frame_start = frame_started;
-        if commands.should_update_render_options {
-            egl.set_vsync(commands.vsync_enabled);
-        }
         if let Some(request) = commands.background {
-            background.upload(&request.pixels, request.width, request.height);
+            report_result(shared, backend.set_background(request));
         }
         if let Some(value) = commands.transform {
             transform = value;
@@ -547,9 +645,10 @@ fn render_loop(shared: &Arc<SharedState>, window: &ffi::NativeWindow) {
         if let Some(request) = commands.model.filter(|request| !request.path.is_empty()) {
             // Release the previous CPU/GPU model before decoding its replacement.
             model = None;
+            backend.clear_model();
             let result = PetModel::load(&request.path, request.resources).and_then(|mut pet| {
-                let gpu = ModelRenderer::new(pet.take_textures(), pet.meshes())?;
-                Ok((pet, gpu))
+                backend.load_model(pet.take_textures(), pet.meshes())?;
+                Ok(pet)
             });
             match result {
                 Ok(loaded) => {
@@ -574,14 +673,7 @@ fn render_loop(shared: &Arc<SharedState>, window: &ffi::NativeWindow) {
                 look_at_active = false;
             }
         }
-        unsafe {
-            ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, 0);
-            ffi::glViewport(0, 0, commands.width, commands.height);
-            ffi::glClearColor(0.0, 0.0, 0.0, 0.0);
-            ffi::glClear(ffi::GL_COLOR_BUFFER_BIT);
-        }
-        report_result(shared, background.draw(commands.width, commands.height));
-        if let Some((pet, gpu)) = model.as_mut() {
+        let model_frame = model.as_mut().map(|pet| {
             let matrix = framing::transform(
                 pet.bounds(),
                 pet.flips_y(),
@@ -600,25 +692,22 @@ fn render_loop(shared: &Arc<SharedState>, window: &ffi::NativeWindow) {
                 shared,
                 pet.update(delta_seconds, (commands.mouth_open, commands.mouth_form)),
             );
-            report_result(
-                shared,
-                gpu.draw(pet.meshes(), matrix, commands.width, commands.height),
-            );
-        }
-        report_result(
+            (pet.meshes(), matrix)
+        });
+        match backend.draw(
             shared,
-            fps_renderer.draw(
-                commands.fps_display_enabled,
-                measured_fps,
-                commands.width,
-                commands.height,
-            ),
-        );
-        if !egl.swap_buffers() {
-            shared.set_error("EGL Surface 提交帧失败");
-            break;
+            [commands.width, commands.height],
+            commands.vsync_enabled,
+            model_frame,
+            commands.fps_display_enabled.then_some(measured_fps),
+        ) {
+            Ok(true) => frames_since_sample += 1,
+            Ok(false) => {}
+            Err(error) => {
+                shared.set_error(error);
+                break;
+            }
         }
-        frames_since_sample += 1;
         let elapsed = fps_sample_start.elapsed().as_secs_f32();
         if elapsed >= 0.5 {
             measured_fps = ((frames_since_sample as f32 / elapsed).round() as i32).clamp(0, 999);

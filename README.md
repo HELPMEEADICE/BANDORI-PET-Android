@@ -13,7 +13,7 @@
   <a href="https://github.com/HELPMEEADICE/BANDORI-PET-Android"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/HELPMEEADICE/BANDORI-PET-Android?color=green"></a>
 </p>
 
-Bandori Pet 是一个 Android 桌面宠物 / 动态壁纸应用，使用 Live2D 模型驱动 BanG Dream! 系列角色的动态演出。基于 Compose + Rust / Neocari + OpenGL ES 2.0 构建，支持 MOC2 和 MOC3 格式模型。
+Bandori Pet 是一个 Android 桌面宠物 / 动态壁纸应用，使用 Live2D 模型驱动 BanG Dream! 系列角色的动态演出。基于 Compose 和 Rust / Neocari，支持 MOC2 和 MOC3 格式模型。渲染默认使用 Vulkan，设备没有兼容的 Vulkan 支持时使用 OpenGL ES 2.0。
 
 ---
 
@@ -51,7 +51,7 @@ Bandori-Pet-Android/
 │   ├── build.gradle.kts          # 应用构建配置
 │   └── src/main/
 │       ├── AndroidManifest.xml
-│       ├── rust/                 # Rust JNI：EGL + Neocari + GLES 渲染循环
+│       ├── rust/                 # Rust JNI：Neocari、Vulkan 与 GLES 渲染循环
 │       │   ├── Cargo.toml
 │       │   └── src/
 │       ├── java/com/bandori/pet/ # Kotlin 源码
@@ -125,7 +125,7 @@ app/src/main/jniLibs/arm64-v8a/
 无需提供 Lua 脚本、LuaJIT 动态库或官方 Cubism Core。
 
 Rust 适配层直接读取 `.zst` 的 `archive://` 内存资源，支持 MOC2 / MOC3 的动作、
-表情、物理、Pose、眨眼、呼吸、视线和口型。OpenGL ES 后端绘制 Neocari 网格，
+表情、物理、Pose、眨眼、呼吸、视线和口型。Vulkan 和 OpenGL ES 后端绘制 Neocari 网格，
 支持普通、叠加、乘算、滤色混合及柔和 / 反向裁剪遮罩；模型切换后释放旧模型和 GPU 资源。
 实现与验证范围见 [迁移说明](docs/neocari-renderer.md)。
 

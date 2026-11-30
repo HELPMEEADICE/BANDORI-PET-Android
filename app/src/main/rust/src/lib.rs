@@ -16,3 +16,7 @@ mod gles;
 mod overlays;
 #[cfg(target_os = "android")]
 mod renderer;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod vulkan;
+#[cfg(target_os = "android")]
+mod vulkan_surface;
