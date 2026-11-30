@@ -56,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -204,6 +205,7 @@ fun Live2DChatOverlay(
                                 model = model,
                                 viewModel = viewModel,
                                 settings = settings,
+                                expanded = expanded,
                                 compactForIme = compactForIme,
                                 input = input,
                                 showingHistory = showingHistory,
@@ -261,6 +263,7 @@ private fun ChatPanelContent(
     model: ModelChoice,
     viewModel: Live2DChatViewModel,
     settings: LlmSettings,
+    expanded: Boolean,
     compactForIme: Boolean,
     input: MutableState<String>,
     showingHistory: Boolean,
@@ -393,6 +396,7 @@ private fun ChatPanelContent(
                     }
                 }
             }
+            val canEdit = !state.isGenerating && companionCanSend(state)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Bottom,
@@ -402,8 +406,22 @@ private fun ChatPanelContent(
                     onValueChange = { input.value = it },
                     modifier = Modifier.weight(1f),
                     placeholder = { Text(I18n.t("chat_input_hint")) },
+                    trailingIcon = {
+                        if (expanded) {
+                            key(model.characterId, state.backendMode, state.characterId, state.conversationId) {
+                                ChatVoiceInputButton(
+                                    enabled = canEdit,
+                                    onTranscript = { transcript ->
+                                        val draft = input.value
+                                        val separator = if (draft.isNotEmpty() && !draft.last().isWhitespace()) " " else ""
+                                        input.value = draft + separator + transcript
+                                    },
+                                )
+                            }
+                        }
+                    },
                     maxLines = if (compactForIme) 1 else 4,
-                    enabled = !state.isGenerating && companionCanSend(state),
+                    enabled = canEdit,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = {
                         val message = input.value
