@@ -21,7 +21,7 @@ Neocari 遵循 GPL-3.0-only，原始 Mocari 的 MIT 声明保留在上游仓库�
 ## Android 后端
 
 独立渲染线程优先使用 Vulkan，通过 wgpu 将帧呈现到 Android 原生窗口。
-设备没有可供该窗口使用的 Vulkan 适配器或透明合成能力时，使用 EGL / OpenGL ES 2.0。
+Android 原生窗口向 wgpu 提供显示句柄和窗口句柄。Vulkan 初始化或首次交换链配置失败时，使用 EGL / OpenGL ES 2.0。
 选定 Vulkan 后，交换链过期或 Surface 丢失会在 Vulkan 路径中处理。
 两个后端均使用 Neocari 的 `Moc3DrawableMesh` 与 `render::common` 绘制顺序，
 处理逐网格透明度、乘算色、滤色色，以及普通、叠加、乘算和滤色混合模式。

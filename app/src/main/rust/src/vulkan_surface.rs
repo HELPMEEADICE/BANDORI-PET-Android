@@ -6,11 +6,6 @@ use neocari::moc3::Moc3DrawableMesh;
 use crate::ffi::NativeWindow;
 use crate::vulkan::{Model, Painter};
 
-pub enum VulkanInitError {
-    Unsupported(String),
-    Failed(String),
-}
-
 pub struct VulkanSurface {
     model: Option<Model>,
     painter: Painter,
@@ -23,30 +18,24 @@ pub struct VulkanSurface {
 }
 
 impl VulkanSurface {
-    pub fn create(window: Arc<NativeWindow>) -> Result<Self, VulkanInitError> {
-        use VulkanInitError::{Failed, Unsupported};
-
+    pub fn create(window: Arc<NativeWindow>, size: [u32; 2], vsync: bool) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         if pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
-            return Err(Unsupported("未发现可用的 Vulkan 适配器".into()));
+            return Err("未发现可用的 Vulkan 适配器".into());
         }
-        let surface = create_surface(&instance, &window).map_err(Failed)?;
+        let surface = create_surface(&instance, &window)?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
-        .map_err(|error| {
-            Unsupported(format!(
-                "设备的 Vulkan 适配器无法向 Android Surface 呈现: {error}"
-            ))
-        })?;
+        .map_err(|error| format!("设备的 Vulkan 适配器无法向 Android Surface 呈现: {error}"))?;
         let capabilities = surface.get_capabilities(&adapter);
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
-            .ok_or_else(|| Unsupported("设备没有可用的 Vulkan Surface 配置".into()))?;
+            .ok_or("设备没有可用的 Vulkan Surface 配置")?;
         // Prefer linear swapchain formats so textures and blend math match the GLES output.
         if let Some(format) = [
             wgpu::TextureFormat::Rgba8Unorm,
@@ -63,13 +52,13 @@ impl VulkanSurface {
         ]
         .into_iter()
         .find(|mode| capabilities.alpha_modes.contains(mode))
-        .ok_or_else(|| Unsupported("设备的 Vulkan Surface 不支持透明合成".into()))?;
+        .ok_or("设备的 Vulkan Surface 不支持透明合成")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("BandoriPet Vulkan"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
-        .map_err(|error| Failed(format!("Vulkan 设备初始化失败: {error}")))?;
+        .map_err(|error| format!("Vulkan 设备初始化失败: {error}"))?;
         let device_error = Arc::new(Mutex::new(None));
         let uncaptured_error = Arc::clone(&device_error);
         device.on_uncaptured_error(Arc::new(move |error| {
@@ -82,7 +71,7 @@ impl VulkanSurface {
             }
         });
         let painter = Painter::new(device, queue, config.format);
-        let session = Self {
+        let mut session = Self {
             model: None,
             painter,
             surface: Some(surface),
@@ -92,7 +81,8 @@ impl VulkanSurface {
             needs_configure: true,
             device_error,
         };
-        session.check_device().map_err(Failed)?;
+        session.check_device()?;
+        session.configure(size, present_mode(vsync))?;
         crate::ffi::log_info(&format!(
             "Live2D 后端: Vulkan ({})",
             adapter.get_info().name
@@ -130,24 +120,12 @@ impl VulkanSurface {
         fps: Option<i32>,
     ) -> Result<bool, String> {
         self.check_device()?;
-        let mode = if vsync {
-            wgpu::PresentMode::Fifo
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        };
+        let mode = present_mode(vsync);
         if self.needs_configure
             || size != [self.config.width, self.config.height]
             || mode != self.config.present_mode
         {
-            self.config.width = size[0];
-            self.config.height = size[1];
-            self.config.present_mode = mode;
-            self.surface
-                .as_ref()
-                .unwrap()
-                .configure(&self.painter.device, &self.config);
-            self.check_device()?;
-            self.needs_configure = false;
+            self.configure(size, mode)?;
         }
 
         use wgpu::CurrentSurfaceTexture::*;
@@ -189,6 +167,18 @@ impl VulkanSurface {
         Ok(true)
     }
 
+    fn configure(&mut self, size: [u32; 2], mode: wgpu::PresentMode) -> Result<(), String> {
+        [self.config.width, self.config.height] = size;
+        self.config.present_mode = mode;
+        self.surface
+            .as_ref()
+            .unwrap()
+            .configure(&self.painter.device, &self.config);
+        self.check_device()?;
+        self.needs_configure = false;
+        Ok(())
+    }
+
     fn check_device(&self) -> Result<(), String> {
         match self.device_error.lock().unwrap().take() {
             Some(error) => Err(error),
@@ -197,13 +187,19 @@ impl VulkanSurface {
     }
 }
 
+fn present_mode(vsync: bool) -> wgpu::PresentMode {
+    if vsync {
+        wgpu::PresentMode::Fifo
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    }
+}
+
 fn create_surface(
     instance: &wgpu::Instance,
     window: &Arc<NativeWindow>,
 ) -> Result<wgpu::Surface<'static>, String> {
     instance
-        .create_surface(wgpu::SurfaceTarget::from_window_without_display(
-            Arc::clone(window),
-        ))
+        .create_surface(Arc::clone(window))
         .map_err(|error| format!("Vulkan Android Surface 创建失败: {error}"))
 }

@@ -275,6 +275,15 @@ impl NativeWindow {
 }
 
 #[cfg(target_os = "android")]
+impl raw_window_handle::HasDisplayHandle for NativeWindow {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(raw_window_handle::DisplayHandle::android())
+    }
+}
+
+#[cfg(target_os = "android")]
 impl raw_window_handle::HasWindowHandle for NativeWindow {
     fn window_handle(
         &self,

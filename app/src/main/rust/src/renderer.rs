@@ -14,7 +14,7 @@ use crate::framing;
 use crate::gles::ModelRenderer;
 use crate::model::PetModel;
 use crate::overlays::{BackgroundRenderer, FpsRenderer};
-use crate::vulkan_surface::{VulkanInitError, VulkanSurface};
+use crate::vulkan_surface::VulkanSurface;
 
 const GAZE_FOLLOW_EASING_PER_SECOND: f32 = 8.0;
 
@@ -502,15 +502,17 @@ struct GlesSurface {
 impl Backend {
     fn create(
         window: &Arc<ffi::NativeWindow>,
-        [width, height]: [i32; 2],
+        size: [i32; 2],
         vsync: bool,
     ) -> Result<Self, String> {
-        match VulkanSurface::create(Arc::clone(window)) {
+        match VulkanSurface::create(Arc::clone(window), size.map(|value| value as u32), vsync) {
             Ok(vulkan) => Ok(Self::Vulkan(Box::new(vulkan))),
-            Err(VulkanInitError::Failed(error)) => Err(error),
-            Err(VulkanInitError::Unsupported(reason)) => {
+            Err(reason) => {
+                let [width, height] = size;
                 window.set_buffers_geometry(width, height);
-                let egl = EglSession::create(window, vsync)?;
+                let egl = EglSession::create(window, vsync).map_err(|error| {
+                    format!("Vulkan 初始化失败: {reason}，OpenGL ES 回退失败: {error}")
+                })?;
                 ffi::log_info(&format!("Live2D 后端: OpenGL ES 2.0 ({reason})"));
                 Ok(Self::Gles(Box::new(GlesSurface {
                     model: None,
@@ -518,7 +520,7 @@ impl Backend {
                     fps: FpsRenderer::default(),
                     egl,
                     window: Arc::clone(window),
-                    size: [width, height],
+                    size,
                     vsync,
                 })))
             }
