@@ -95,13 +95,17 @@ jobs:
           echo "NEOCARI_TEST_MODEL2=$RUNNER_TEMP/moc2-fixture/kasumi2.model.json" >> "$GITHUB_ENV"
 
       - name: Install Mesa for offscreen Vulkan and GLES regression tests
-        run: sudo apt-get update && sudo apt-get install --yes libegl1-mesa-dev libgles2-mesa-dev mesa-vulkan-drivers
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libegl1-mesa-dev libgles2-mesa-dev libvulkan1 mesa-vulkan-drivers
+          DRIVER="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$DRIVER"
+          echo "VK_DRIVER_FILES=$DRIVER" >> "$GITHUB_ENV"
 
       - name: Run runtime regression tests
         env:
           EGL_PLATFORM: surfaceless
           LIBGL_ALWAYS_SOFTWARE: "true"
-          VK_LOADER_DRIVERS_SELECT: lvp_icd*.json
         run: cargo test --manifest-path app/src/main/rust/Cargo.toml --locked -- --include-ignored
 
       - name: Run Clippy
