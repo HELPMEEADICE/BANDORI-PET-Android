@@ -29,6 +29,9 @@ for version in ("base","head"):
     assert source.endswith("}") and "[0x3057, 64, 0x3056, 64," in source
     source = source.replace("[0x3057, 64, 0x3056, 64,", "[0x3057, 256, 0x3056, 256,")
     expr = "{ let (textures, meshes) = pet.prepare_upload(); ModelRenderer::new(textures, meshes).unwrap() }" if version == "head" else "ModelRenderer::new(pet.take_textures(), pet.meshes()).unwrap()"
+    source = source.replace("            let mut id = 0;", """            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            println!("ATLAS before-upload {} {} {:?}",texture.width(),texture.height(),s.lines().filter(|l| l.starts_with("VmRSS:")||l.starts_with("VmHWM:")).collect::<Vec<_>>());
+            let mut id = 0;""",1) if "if texture.width() > renderer.max_texture_size" in source else source
     gp.write_text(source[:-1] + probe.replace("UPLOAD_MODEL", expr) + "\n}\n")
     vp = cargo.parent / "src/vulkan.rs"
     source = vp.read_text().rstrip()
@@ -52,6 +55,8 @@ for i in range(5):
             env = {**os.environ,"PROBE_MODEL":str(model),"PROBE_OUTPUT":str(out),"PROBE_ASSET":asset}
             logs = subprocess.check_output([binaries[version],"--exact","gles::tests::compare_fixture_performance_and_pixels","--nocapture"],env=env,text=True)
             metrics = next(line.split() for line in logs.splitlines() if line.startswith("METRICS "))
+            if i == 2:
+                print(version,asset,"\n"+"\n".join(line for line in logs.splitlines() if line.startswith(("STAGE ","ATLAS "))),flush=True)
             runs[version][asset].append(list(map(float, metrics[2:])))
             if i == 0:
                 subprocess.run([binaries[version],"--exact","vulkan::tests::compare_vulkan_fixture_pixels","--nocapture"],env=env,check=True)

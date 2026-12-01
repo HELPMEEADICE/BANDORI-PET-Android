@@ -15,6 +15,11 @@
                 }
             }
         }
+        fn stage(label: &str) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kb = |key: &str| status.lines().find(|line| line.starts_with(key)).unwrap().split_whitespace().nth(1).unwrap();
+            println!("STAGE {label} {} {}", kb("VmRSS:"), kb("VmHWM:"));
+        }
         let _context = Context::new();
         let path = std::env::var("PROBE_MODEL").unwrap();
         let path = Path::new(&path);
@@ -22,11 +27,14 @@
         let mut files = HashMap::new();
         collect(root, root, &mut files);
         let model_path = format!("archive://bench/{}", path.file_name().unwrap().to_str().unwrap());
+        stage("archive-ready");
         let started = Instant::now();
         let mut pet = PetModel::load(&model_path, files).unwrap();
+        stage("model-loaded");
         let mut renderer = UPLOAD_MODEL;
         unsafe { glFinish(); }
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        stage("uploaded");
         let size = 256;
         let matrix = framing::transform(pet.bounds(), pet.flips_y(), size, size, (0.0, 0.0, 1.0));
         let output = std::env::var("PROBE_OUTPUT").unwrap();
@@ -49,6 +57,7 @@
             }
             renderer.draw(pet.meshes(), matrix, size, size).unwrap();
             unsafe { glFinish(); }
+            if matches!(frame,0|119) { stage(if frame==0 {"first-frame"} else {"last-frame"}); }
             if frame >= 10 {
                 durations.push(started.elapsed().as_secs_f64() * 1000.0);
             }
