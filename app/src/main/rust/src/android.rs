@@ -345,6 +345,22 @@ pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_lookAt(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_setCameraGaze(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    active: jboolean,
+    x: jfloat,
+    y: jfloat,
+) {
+    jni_catch((), || {
+        if let Some(renderer) = renderer(handle) {
+            renderer.set_camera_gaze((active == JNI_TRUE).then_some((x, y)));
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_playAction(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,

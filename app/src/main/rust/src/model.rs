@@ -26,6 +26,12 @@ struct MotionRef {
     fade_out: f32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct CameraGaze {
+    pub direction: (f32, f32),
+    pub weight: f32,
+}
+
 enum Runtime {
     Moc2(Box<Moc2Runtime>),
     Moc3(Box<Moc3Animation>),
@@ -51,7 +57,13 @@ impl Moc3Animation {
         self.fade_elapsed = 0.0;
     }
 
-    fn update(&mut self, dt: f32, drag: (f32, f32), mouth: (f32, f32)) -> Option<()> {
+    fn update(
+        &mut self,
+        dt: f32,
+        drag: (f32, f32),
+        mouth: (f32, f32),
+        gaze: CameraGaze,
+    ) -> Option<()> {
         self.time += dt;
         let runtime = &mut self.runtime;
         runtime.reset_parameters();
@@ -86,8 +98,8 @@ impl Moc3Animation {
             ("ParamAngleY", y * 30.0),
             ("ParamAngleZ", -x * y * 10.0),
             ("ParamBodyAngleX", x * 9.0),
-            ("ParamEyeBallX", x),
-            ("ParamEyeBallY", y),
+            ("ParamEyeBallX", x + (gaze.direction.0 - x) * gaze.weight),
+            ("ParamEyeBallY", y + (gaze.direction.1 - y) * gaze.weight),
             ("ParamBreath", 0.5 + 0.5 * (phase / 3.2).sin()),
             ("ParamMouthOpenY", mouth.0),
             ("ParamMouthForm", mouth.1),
@@ -423,21 +435,35 @@ impl PetModel {
         Ok(())
     }
 
-    pub fn update(&mut self, dt: f32, mouth: (f32, f32)) -> Result<(), String> {
+    pub fn update(&mut self, dt: f32, mouth: (f32, f32), gaze: CameraGaze) -> Result<(), String> {
         let finished = match &mut self.runtime {
             Runtime::Moc2(runtime) => {
                 runtime.set_drag(self.drag.0, self.drag.1);
                 runtime.set_parameter("PARAM_MOUTH_OPEN_Y", 0.0);
                 runtime.set_parameter("PARAM_MOUTH_FORM", 0.0);
-                runtime.update(dt).ok_or("Neocari MOC2 动画更新失败")?;
-                runtime.set_parameter("PARAM_MOUTH_OPEN_Y", mouth.0);
-                runtime.set_parameter("PARAM_MOUTH_FORM", mouth.1);
-                runtime.update_meshes().ok_or("Neocari MOC2 口型更新失败")?;
+                runtime
+                    .update_with_parameters(dt, |runtime| {
+                        runtime.set_parameter("PARAM_MOUTH_OPEN_Y", mouth.0);
+                        runtime.set_parameter("PARAM_MOUTH_FORM", mouth.1);
+                        if gaze.weight > 0.0 {
+                            runtime.set_parameter_weighted(
+                                "PARAM_EYE_BALL_X",
+                                gaze.direction.0,
+                                gaze.weight,
+                            );
+                            runtime.set_parameter_weighted(
+                                "PARAM_EYE_BALL_Y",
+                                gaze.direction.1,
+                                gaze.weight,
+                            );
+                        }
+                    })
+                    .ok_or("Neocari MOC2 动画更新失败")?;
                 runtime.is_motion_finished()
             }
             Runtime::Moc3(animation) => {
                 animation
-                    .update(dt, self.drag, mouth)
+                    .update(dt, self.drag, mouth, gaze)
                     .ok_or("Neocari MOC3 动画更新失败")?;
                 let finished = animation
                     .player

@@ -733,8 +733,11 @@ pub(crate) mod tests {
             }
             archive.look_at(0.7, 0.3);
             disk.look_at(0.7, 0.3);
-            archive.update(1.0 / 60.0, (0.6, -0.2)).unwrap();
-            disk.update(1.0 / 60.0, (0.6, -0.2)).unwrap();
+            archive
+                .update(1.0 / 60.0, (0.6, -0.2), Default::default())
+                .unwrap();
+            disk.update(1.0 / 60.0, (0.6, -0.2), Default::default())
+                .unwrap();
             assert_eq!(
                 archive.meshes(),
                 disk.meshes(),

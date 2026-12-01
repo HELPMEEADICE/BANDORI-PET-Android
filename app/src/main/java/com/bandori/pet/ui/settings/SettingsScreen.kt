@@ -1,9 +1,12 @@
 package com.bandori.pet.ui.settings
 
+import android.Manifest
 import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,6 +64,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.bandori.pet.DarkModeSetting
 import com.bandori.pet.FloatingLive2DItem
 import com.bandori.pet.FloatingOverlaySettings
@@ -557,6 +561,16 @@ private fun RenderSettingsCard(
     onSettingsChanged: (RenderSettings) -> Unit,
 ) {
     val context = LocalContext.current
+    val hasFrontCamera = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            onSettingsChanged(settings.copy(gazeTrackingEnabled = true))
+        } else {
+            Toast.makeText(context, I18n.t("settings_gaze_tracking_permission"), Toast.LENGTH_SHORT).show()
+        }
+    }
     var fpsLimit by remember(settings.fpsLimit) { mutableFloatStateOf(settings.fpsLimit.toFloat()) }
     var renderResolutionIndex by remember(settings.renderResolution) {
         mutableFloatStateOf(settings.renderResolution.ordinal.toFloat())
@@ -693,6 +707,33 @@ private fun RenderSettingsCard(
                 Switch(
                     checked = settings.gazeFollowEnabled,
                     onCheckedChange = { enabled -> onSettingsChanged(settings.copy(gazeFollowEnabled = enabled)) },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(I18n.t("settings_gaze_tracking"), fontWeight = FontWeight.SemiBold)
+                    Text(
+                        I18n.t(if (hasFrontCamera) "settings_gaze_tracking_desc" else "settings_gaze_tracking_no_camera"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Switch(
+                    checked = settings.gazeTrackingEnabled,
+                    enabled = hasFrontCamera || settings.gazeTrackingEnabled,
+                    onCheckedChange = { enabled ->
+                        if (!enabled ||
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            onSettingsChanged(settings.copy(gazeTrackingEnabled = enabled))
+                        } else {
+                            cameraPermission.launch(Manifest.permission.CAMERA)
+                        }
+                    },
                 )
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

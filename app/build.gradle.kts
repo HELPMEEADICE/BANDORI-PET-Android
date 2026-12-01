@@ -50,6 +50,10 @@ android {
         compose = true
     }
 
+    androidResources {
+        noCompress += "task"
+    }
+
     buildTypes {
         release {
             signingConfigs.findByName("release")?.let { signingConfig = it }
@@ -189,6 +193,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    implementation("com.google.mediapipe:tasks-vision:0.10.26")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

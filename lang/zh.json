@@ -58,6 +58,11 @@
     "settings_gaze": "视线跟随",
     "settings_gaze_on": "点击 Live2D 或桌面壁纸时，模型会看向点击位置。",
     "settings_gaze_off": "关闭时点击只触发原本的动作反馈。",
+    "settings_gaze_tracking": "视线追踪",
+    "settings_gaze_tracking_desc": "在 Live2D 页面上，模型的眼睛会跟随你的视线。前置摄像头画面仅在设备端处理。",
+    "settings_gaze_tracking_no_camera": "此功能需要前置摄像头。",
+    "settings_gaze_tracking_permission": "请允许访问摄像头以使用视线追踪。",
+    "settings_gaze_tracking_error": "无法启动视线追踪，请检查前置摄像头是否可用。",
 
     "settings_bg_label": "Live2D 背景",
     "settings_bg_default": "使用默认渐变背景。",

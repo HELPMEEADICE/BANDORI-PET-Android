@@ -12,11 +12,12 @@ use neocari::moc3::Moc3DrawableMesh;
 use crate::ffi;
 use crate::framing;
 use crate::gles::ModelRenderer;
-use crate::model::PetModel;
+use crate::model::{CameraGaze, PetModel};
 use crate::overlays::{BackgroundRenderer, FpsRenderer};
 use crate::vulkan_surface::VulkanSurface;
 
 const GAZE_FOLLOW_EASING_PER_SECOND: f32 = 8.0;
+const CAMERA_GAZE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -62,6 +63,7 @@ struct ControlState {
     pending_touch: Option<(f32, f32)>,
     pending_look_at: bool,
     look_at: (f32, f32),
+    camera_gaze: Option<((f32, f32), Instant)>,
     pending_transform: bool,
     transform: (f32, f32, f32),
     mouth_open: f32,
@@ -98,6 +100,7 @@ impl ControlState {
             pending_touch: None,
             pending_look_at: false,
             look_at: (0.5, 0.5),
+            camera_gaze: None,
             pending_transform: false,
             transform: (0.0, 0.0, 1.0),
             mouth_open: 0.0,
@@ -118,6 +121,10 @@ impl ControlState {
             touch: self.pending_touch.take(),
             should_look_at: self.pending_look_at,
             look_at: self.look_at,
+            camera_gaze: self
+                .camera_gaze
+                .filter(|(_, received)| received.elapsed() < CAMERA_GAZE_TIMEOUT)
+                .map(|(direction, _)| direction),
             transform: self.pending_transform.then_some(self.transform),
             mouth_open: self.mouth_open,
             mouth_form: self.mouth_form,
@@ -139,6 +146,7 @@ struct FrameCommands {
     touch: Option<(f32, f32)>,
     should_look_at: bool,
     look_at: (f32, f32),
+    camera_gaze: Option<(f32, f32)>,
     transform: Option<(f32, f32, f32)>,
     mouth_open: f32,
     mouth_form: f32,
@@ -303,6 +311,12 @@ impl RendererHandle {
         let mut state = lock_unpoisoned(&self.shared.control);
         state.look_at = (x_ratio.clamp(0.0, 1.0), y_ratio.clamp(0.0, 1.0));
         state.pending_look_at = true;
+    }
+
+    pub fn set_camera_gaze(&self, direction: Option<(f32, f32)>) {
+        lock_unpoisoned(&self.shared.control).camera_gaze = direction
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| ((x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)), Instant::now()));
     }
 
     pub fn play_action(&self, tag: String) {
@@ -623,6 +637,7 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
     let mut measured_fps = 0_i32;
     let mut look_at_active = false;
     let mut smoothed_look_at = (0.5_f32, 0.5_f32);
+    let mut camera_gaze = CameraGaze::default();
 
     while let Some((commands, resumed)) = shared.next_frame() {
         let frame_started = Instant::now();
@@ -631,6 +646,7 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
             fps_sample_start = frame_started;
             frames_since_sample = 0;
             measured_fps = 0;
+            camera_gaze = CameraGaze::default();
         }
         // Process commands taken on resume too; skipping them loses model loads.
         let delta_seconds = frame_started
@@ -664,8 +680,8 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
         if commands.should_look_at {
             look_at_active = true;
         }
+        let easing = (delta_seconds * GAZE_FOLLOW_EASING_PER_SECOND).clamp(0.0, 1.0);
         if look_at_active {
-            let easing = (delta_seconds * GAZE_FOLLOW_EASING_PER_SECOND).clamp(0.0, 1.0);
             smoothed_look_at.0 += (commands.look_at.0 - smoothed_look_at.0) * easing;
             smoothed_look_at.1 += (commands.look_at.1 - smoothed_look_at.1) * easing;
             if (commands.look_at.0 - smoothed_look_at.0).abs() < 0.001
@@ -673,6 +689,20 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
             {
                 smoothed_look_at = commands.look_at;
                 look_at_active = false;
+            }
+        }
+        if let Some((x, y)) = commands.camera_gaze {
+            if camera_gaze.weight == 0.0 {
+                camera_gaze.direction = (x, y);
+            } else {
+                camera_gaze.direction.0 += (x - camera_gaze.direction.0) * easing;
+                camera_gaze.direction.1 += (y - camera_gaze.direction.1) * easing;
+            }
+            camera_gaze.weight += (1.0 - camera_gaze.weight) * easing;
+        } else {
+            camera_gaze.weight *= 1.0 - easing;
+            if camera_gaze.weight < 0.001 {
+                camera_gaze.weight = 0.0;
             }
         }
         let model_frame = model.as_mut().map(|pet| {
@@ -692,7 +722,11 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
             pet.look_at(smoothed_look_at.0, smoothed_look_at.1);
             report_result(
                 shared,
-                pet.update(delta_seconds, (commands.mouth_open, commands.mouth_form)),
+                pet.update(
+                    delta_seconds,
+                    (commands.mouth_open, commands.mouth_form),
+                    camera_gaze,
+                ),
             );
             (pet.meshes(), matrix)
         });

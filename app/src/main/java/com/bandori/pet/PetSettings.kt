@@ -16,6 +16,7 @@ const val KEY_FPS_DISPLAY_ENABLED = "fps_display_enabled"
 const val KEY_VSYNC_ENABLED = "vsync_enabled"
 const val KEY_RENDER_RESOLUTION = "render_resolution"
 const val KEY_GAZE_FOLLOW_ENABLED = "gaze_follow_enabled"
+const val KEY_GAZE_TRACKING_ENABLED = "gaze_tracking_enabled"
 const val KEY_LIVE2D_BACKGROUND_URI = "live2d_background_uri"
 const val KEY_WALLPAPER_BACKGROUND_URI = "wallpaper_background_uri"
 const val KEY_SELECTED_CHARACTER_ID = "selected_character_id"
@@ -137,6 +138,7 @@ data class RenderSettings(
     val vsyncEnabled: Boolean = true,
     val renderResolution: RenderResolution = RenderResolution.PointToPoint,
     val gazeFollowEnabled: Boolean = false,
+    val gazeTrackingEnabled: Boolean = false,
     val backgroundUri: String? = null,
 ) {
     fun save(context: Context) {
@@ -147,6 +149,7 @@ data class RenderSettings(
             .putBoolean(KEY_VSYNC_ENABLED, vsyncEnabled)
             .putString(KEY_RENDER_RESOLUTION, renderResolution.value)
             .putBoolean(KEY_GAZE_FOLLOW_ENABLED, gazeFollowEnabled)
+            .putBoolean(KEY_GAZE_TRACKING_ENABLED, gazeTrackingEnabled)
             .apply {
                 if (backgroundUri.isNullOrBlank()) {
                     remove(KEY_LIVE2D_BACKGROUND_URI)
@@ -166,6 +169,7 @@ data class RenderSettings(
                 vsyncEnabled = prefs.getBoolean(KEY_VSYNC_ENABLED, true),
                 renderResolution = RenderResolution.fromValue(prefs.getString(KEY_RENDER_RESOLUTION, null)),
                 gazeFollowEnabled = prefs.getBoolean(KEY_GAZE_FOLLOW_ENABLED, false),
+                gazeTrackingEnabled = prefs.getBoolean(KEY_GAZE_TRACKING_ENABLED, false),
                 backgroundUri = prefs.getString(KEY_LIVE2D_BACKGROUND_URI, null),
             )
         }

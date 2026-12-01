@@ -58,6 +58,11 @@
     "settings_gaze": "Gaze Follow",
     "settings_gaze_on": "When clicking the Live2D or wallpaper, the model looks toward the touch point.",
     "settings_gaze_off": "When off, clicks only trigger motion feedback.",
+    "settings_gaze_tracking": "Eye Tracking",
+    "settings_gaze_tracking_desc": "The model follows your gaze on the Live2D screen. Front camera frames are processed on your device.",
+    "settings_gaze_tracking_no_camera": "This feature requires a front camera.",
+    "settings_gaze_tracking_permission": "Allow camera access to use eye tracking.",
+    "settings_gaze_tracking_error": "Could not start eye tracking. Check that the front camera is available.",
 
     "settings_bg_label": "Live2D Background",
     "settings_bg_default": "Using default gradient background.",

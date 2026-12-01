@@ -1,6 +1,9 @@
 package com.bandori.pet.ui.live2d
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -45,8 +48,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -54,6 +59,7 @@ import com.bandori.pet.I18n
 import com.bandori.pet.Live2DControlIcon
 import com.bandori.pet.RenderSettings
 import com.bandori.pet.data.ModelChoice
+import com.bandori.pet.live2d.CameraGazeTracking
 import com.bandori.pet.live2d.Live2DRenderView
 import com.bandori.pet.llm.ChatBackendMode
 import com.bandori.pet.llm.Live2DChatViewModel
@@ -316,6 +322,26 @@ private fun Live2DRenderer(
         renderView?.setRenderingActive(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         onDispose {
             lifecycle.removeObserver(observer)
+        }
+    }
+
+    val view = renderView
+    if (renderSettings.gazeTrackingEnabled && view != null) {
+        LifecycleResumeEffect(view, lifecycleOwner = lifecycleOwner) {
+            val context = view.context
+            val tracking = if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                CameraGazeTracking(view, lifecycleOwner, view::setCameraGaze) {
+                    view.setCameraGaze(null)
+                    Toast.makeText(context, I18n.t("settings_gaze_tracking_error"), Toast.LENGTH_SHORT).show()
+                }.also { it.start() }
+            } else {
+                Toast.makeText(context, I18n.t("settings_gaze_tracking_permission"), Toast.LENGTH_SHORT).show()
+                null
+            }
+            onPauseOrDispose {
+                tracking?.close()
+                view.setCameraGaze(null)
+            }
         }
     }
 
