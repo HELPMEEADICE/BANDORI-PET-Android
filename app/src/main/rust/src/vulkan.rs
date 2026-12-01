@@ -5,10 +5,10 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use neocari::assets::DecodedTexture;
 use neocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
-use neocari::render::common::{DrawableInfo, draw_order_indices};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
+use crate::draw_order::DrawOrder;
 use crate::overlays::{background_vertices, fps_vertices};
 
 #[repr(C)]
@@ -49,6 +49,7 @@ struct Overlay {
 struct Mesh {
     indices: Range<u32>,
     base_vertex: i32,
+    vertex_count: usize,
     texture: usize,
 }
 
@@ -56,10 +57,13 @@ pub struct Model {
     textures: Vec<Image>,
     meshes: Vec<Mesh>,
     indices: Buffer,
-    vertices: Buffer,
+    positions: Buffer,
+    uvs: Buffer,
     materials: Buffer,
-    vertex_data: Vec<Vertex>,
+    position_data: Vec<[f32; 2]>,
     material_data: Vec<Material>,
+    order: DrawOrder,
+    mask: Option<([u32; 2], Image)>,
 }
 
 pub struct Painter {
@@ -70,7 +74,6 @@ pub struct Painter {
     white: Image,
     pipelines: [RenderPipeline; 4],
     mask_pipeline: RenderPipeline,
-    mask: Option<([u32; 2], Image)>,
     overlay_materials: Buffer,
     background: Option<([i32; 2], Image)>,
     background_mesh: Option<([u32; 2], Overlay)>,
@@ -133,9 +136,14 @@ impl Painter {
                     compilation_options: Default::default(),
                     buffers: &[
                         Some(VertexBufferLayout {
-                            array_stride: size_of::<Vertex>() as u64,
+                            array_stride: size_of::<[f32; 2]>() as u64,
                             step_mode: VertexStepMode::Vertex,
-                            attributes: &vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+                            attributes: &vertex_attr_array![0 => Float32x2],
+                        }),
+                        Some(VertexBufferLayout {
+                            array_stride: size_of::<[f32; 2]>() as u64,
+                            step_mode: VertexStepMode::Vertex,
+                            attributes: &vertex_attr_array![1 => Float32x2],
                         }),
                         Some(VertexBufferLayout {
                             array_stride: size_of::<Material>() as u64,
@@ -169,7 +177,12 @@ impl Painter {
             preserve_alpha(BlendFactor::One, BlendFactor::OneMinusSrc),
         ]
         .map(|blend| pipeline("color", format, blend));
-        let mask_pipeline = pipeline("mask", TextureFormat::Rgba8Unorm, normal);
+        // Every channel of the mask shader contains the same 8-bit coverage.
+        let mask_pipeline = pipeline(
+            "mask",
+            TextureFormat::R8Unorm,
+            preserve_alpha(BlendFactor::One, BlendFactor::OneMinusSrc),
+        );
         let overlay_materials = buffer(
             &device,
             "Overlay materials",
@@ -195,7 +208,6 @@ impl Painter {
             white,
             pipelines,
             mask_pipeline,
-            mask: None,
             overlay_materials,
             background: None,
             background_mesh: None,
@@ -244,10 +256,10 @@ impl Painter {
 
     pub fn load_model(
         &self,
-        textures: Vec<DecodedTexture>,
+        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<Model, String> {
-        let mut vertex_count = 0;
+        let mut uvs = Vec::<[f32; 2]>::new();
         let mut indices = Vec::new();
         let mut ranges = Vec::with_capacity(meshes.len());
         for mesh in meshes {
@@ -269,30 +281,35 @@ impl Painter {
             indices.extend_from_slice(mesh.indices());
             ranges.push(Mesh {
                 indices: start..indices.len() as u32,
-                base_vertex: vertex_count as i32,
+                base_vertex: uvs.len() as i32,
+                vertex_count: mesh.vertices().len(),
                 texture,
             });
-            vertex_count += mesh.vertices().len();
+            uvs.extend(mesh.vertices().iter().map(|vertex| vertex.uv()));
         }
-        let vertex_bytes = vertex_count.max(1) * size_of::<Vertex>();
+        let vertex_count = uvs.len();
+        let position_bytes = vertex_count.max(1) * size_of::<[f32; 2]>();
         let material_bytes = (meshes.len() + 1) * size_of::<Material>();
         let index_bytes = indices.len().max(2).next_multiple_of(2) * size_of::<u16>();
-        if [vertex_bytes, material_bytes, index_bytes]
+        if [position_bytes, material_bytes, index_bytes]
             .into_iter()
             .any(|bytes| bytes as u64 > self.device.limits().max_buffer_size)
         {
             return Err("模型网格超过设备 Vulkan 缓冲区限制".into());
         }
         let textures = textures
-            .into_iter()
             .map(|texture| {
-                self.upload(
+                let texture = texture?;
+                let image = self.upload(
                     [texture.width(), texture.height()],
                     TextureFormat::Rgba8Unorm,
                     texture.rgba(),
-                )
+                )?;
+                // Start the DMA before the loader decodes the next atlas.
+                self.queue.submit([]);
+                Ok(image)
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, String>>()?;
         let writable_buffer = |label, bytes| {
             self.device.create_buffer(&BufferDescriptor {
                 label: Some(label),
@@ -304,14 +321,20 @@ impl Painter {
         if indices.is_empty() {
             indices.push(0);
         }
+        if uvs.is_empty() {
+            uvs.push([0.0; 2]);
+        }
         Ok(Model {
             textures,
             meshes: ranges,
             indices: buffer(&self.device, "Model indices", &indices, BufferUsages::INDEX),
-            vertices: writable_buffer("Model vertices", vertex_bytes),
+            positions: writable_buffer("Model positions", position_bytes),
+            uvs: buffer(&self.device, "Model UVs", &uvs, BufferUsages::VERTEX),
             materials: writable_buffer("Model materials", material_bytes),
-            vertex_data: Vec::with_capacity(vertex_count),
+            position_data: Vec::with_capacity(vertex_count),
             material_data: Vec::with_capacity(meshes.len() + 1),
+            order: DrawOrder::default(),
+            mask: None,
         })
     }
 
@@ -326,21 +349,19 @@ impl Painter {
             .device
             .create_command_encoder(&CommandEncoderDescriptor::default());
         self.prepare_overlays(size, fps);
-        {
-            let mut pass = begin_pass(&mut encoder, view, LoadOp::Clear(Color::TRANSPARENT));
-            if let (Some((_, background)), Some((_, mesh))) =
-                (&self.background, &self.background_mesh)
-            {
-                self.draw_overlay(&mut pass, mesh, background, 0..1);
-            }
-        }
-        if let Some((model, meshes, transform)) = model {
+        let model = if let Some((model, meshes, transform)) = model {
             model.update(&self.queue, meshes, transform)?;
-            self.draw_model(&mut encoder, view, size, model, meshes);
-        }
-        if let (Some(_), Some((_, mesh))) = (fps, &self.fps_mesh) {
-            let mut pass = begin_pass(&mut encoder, view, LoadOp::Load);
-            self.draw_overlay(&mut pass, mesh, &self.white, 1..3);
+            model.order.update(meshes);
+            (!model.order.visible.is_empty()).then_some((model, meshes))
+        } else {
+            None
+        };
+        if let Some((model, meshes)) = model {
+            self.draw_model(&mut encoder, view, size, model, meshes, fps.is_some());
+        } else {
+            let mut pass = begin_pass(&mut encoder, view, LoadOp::Clear(Color::TRANSPARENT));
+            self.draw_background(&mut pass);
+            self.draw_fps(&mut pass, fps.is_some());
         }
         self.queue.submit([encoder.finish()]);
         Ok(())
@@ -394,8 +415,10 @@ impl Painter {
         pass.set_pipeline(&self.pipelines[0]);
         pass.set_bind_group(0, &image.binding, &[]);
         pass.set_bind_group(1, &self.white.binding, &[]);
-        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_vertex_buffer(1, self.overlay_materials.slice(..));
+        let uv_offset = mesh.count as u64 * size_of::<[f32; 2]>() as u64;
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..uv_offset));
+        pass.set_vertex_buffer(1, mesh.vertices.slice(uv_offset..));
+        pass.set_vertex_buffer(2, self.overlay_materials.slice(..));
         let count = mesh.count / materials.len() as u32;
         for (index, material) in materials.enumerate() {
             let start = index as u32 * count;
@@ -403,18 +426,29 @@ impl Painter {
         }
     }
 
+    fn draw_background(&self, pass: &mut RenderPass<'_>) {
+        if let (Some((_, image)), Some((_, mesh))) = (&self.background, &self.background_mesh) {
+            self.draw_overlay(pass, mesh, image, 0..1);
+        }
+    }
+
+    fn draw_fps(&self, pass: &mut RenderPass<'_>, enabled: bool) {
+        if enabled && let Some((_, mesh)) = &self.fps_mesh {
+            self.draw_overlay(pass, mesh, &self.white, 1..3);
+        }
+    }
+
     fn draw_model(
-        &mut self,
+        &self,
         encoder: &mut CommandEncoder,
         view: &TextureView,
         size: [u32; 2],
-        model: &Model,
+        model: &mut Model,
         meshes: &[Moc3DrawableMesh],
+        show_fps: bool,
     ) {
-        let infos: Vec<_> = meshes.iter().map(DrawableInfo::from_mesh).collect();
-        let mut order = draw_order_indices(&infos);
-        order.retain(|&i| infos[i].is_visible());
-        let mut remaining = order.as_slice();
+        let mut remaining = model.order.visible.as_slice();
+        let mut first_color_pass = true;
         // Keep each color pass open until a different set of masks is needed.
         while let Some(&first) = remaining.first() {
             let masks = meshes[first].masks();
@@ -428,8 +462,8 @@ impl Painter {
                 &self.white
             } else {
                 // The same target is reusable for any number of distinct mask sets.
-                self.ensure_mask(size);
-                let (_, mask) = self.mask.as_ref().expect("mask was just allocated");
+                self.ensure_mask(&mut model.mask, size);
+                let (_, mask) = model.mask.as_ref().expect("mask was just allocated");
                 let mut pass = begin_pass(encoder, &mask.view, LoadOp::Clear(Color::TRANSPARENT));
                 pass.set_pipeline(&self.mask_pipeline);
                 pass.set_bind_group(1, &self.white.binding, &[]);
@@ -441,7 +475,18 @@ impl Painter {
                 }
                 mask
             };
-            let mut pass = begin_pass(encoder, view, LoadOp::Load);
+            // Keep the background and FPS in the first and last color passes so a
+            // tile-based GPU needn't store/load the surface just for an overlay.
+            let load = if first_color_pass {
+                LoadOp::Clear(Color::TRANSPARENT)
+            } else {
+                LoadOp::Load
+            };
+            let mut pass = begin_pass(encoder, view, load);
+            if first_color_pass {
+                self.draw_background(&mut pass);
+                first_color_pass = false;
+            }
             model.bind(&mut pass);
             pass.set_bind_group(1, &mask.binding, &[]);
             for &index in group {
@@ -454,26 +499,28 @@ impl Painter {
                 pass.set_pipeline(&self.pipelines[pipeline]);
                 model.draw(&mut pass, &model.meshes[index], index as u32);
             }
+            if remaining.is_empty() {
+                self.draw_fps(&mut pass, show_fps);
+            }
         }
     }
 
-    fn ensure_mask(&mut self, size: [u32; 2]) {
+    fn ensure_mask(&self, mask: &mut Option<([u32; 2], Image)>, size: [u32; 2]) {
         let limit = self.device.limits().max_texture_dimension_2d.min(2048);
         let scale = (limit as f32 / size[0].max(size[1]) as f32).min(1.0);
         let size = size.map(|dimension| ((dimension as f32 * scale) as u32).max(1));
-        if self
-            .mask
+        if mask
             .as_ref()
             .is_none_or(|(allocated, _)| *allocated != size)
         {
-            self.mask = Some((
+            *mask = Some((
                 size,
                 create_image(
                     &self.device,
                     &self.texture_layout,
                     &self.sampler,
                     size,
-                    TextureFormat::Rgba8Unorm,
+                    TextureFormat::R8Unorm,
                     TextureUsages::RENDER_ATTACHMENT,
                 ),
             ));
@@ -489,16 +536,19 @@ impl Model {
         transform: [f32; 4],
     ) -> Result<(), String> {
         let [sx, sy, tx, ty] = transform;
-        self.vertex_data.clear();
+        if meshes.len() != self.meshes.len() {
+            return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
+        }
+        self.position_data.clear();
         self.material_data.clear();
-        for mesh in meshes {
-            self.vertex_data
+        for (mesh, range) in meshes.iter().zip(&self.meshes) {
+            if mesh.vertices().len() != range.vertex_count {
+                return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
+            }
+            self.position_data
                 .extend(mesh.vertices().iter().map(|vertex| {
                     let [x, y] = vertex.position();
-                    Vertex {
-                        position: [x * sx + tx, y * sy + ty],
-                        uv: vertex.uv(),
-                    }
+                    [x * sx + tx, y * sy + ty]
                 }));
             self.material_data.push(Material {
                 multiply: mesh.multiply_color(),
@@ -514,19 +564,17 @@ impl Model {
             });
         }
         self.material_data.push(Material::WHITE);
-        if meshes.len() != self.meshes.len()
-            || size_of_val(self.vertex_data.as_slice()) as u64 > self.vertices.size()
-        {
-            return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
+        if !self.position_data.is_empty() {
+            queue.write_buffer(&self.positions, 0, cast_slice(&self.position_data));
         }
-        queue.write_buffer(&self.vertices, 0, cast_slice(&self.vertex_data));
         queue.write_buffer(&self.materials, 0, cast_slice(&self.material_data));
         Ok(())
     }
 
     fn bind(&self, pass: &mut RenderPass<'_>) {
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.set_vertex_buffer(1, self.materials.slice(..));
+        pass.set_vertex_buffer(0, self.positions.slice(..));
+        pass.set_vertex_buffer(1, self.uvs.slice(..));
+        pass.set_vertex_buffer(2, self.materials.slice(..));
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint16);
     }
 
@@ -544,8 +592,13 @@ impl Model {
 
 impl Overlay {
     fn new(device: &Device, vertices: &[Vertex]) -> Self {
+        let data: Vec<_> = vertices
+            .iter()
+            .map(|vertex| vertex.position)
+            .chain(vertices.iter().map(|vertex| vertex.uv))
+            .collect();
         Self {
-            vertices: buffer(device, "Overlay vertices", vertices, BufferUsages::VERTEX),
+            vertices: buffer(device, "Overlay vertices", &data, BufferUsages::VERTEX),
             count: vertices.len() as u32,
         }
     }
@@ -746,7 +799,9 @@ mod tests {
             painter.set_background(pixels, 1, 1).unwrap();
             let meshes = [quad(0, flags, 1.0, 0.0, vec![])];
             let texture = DecodedTexture::new(1, 1, vec![255, 0, 0, 128]);
-            let mut model = painter.load_model(vec![texture], &meshes).unwrap();
+            let mut model = painter
+                .load_model(std::iter::once(Ok(texture)), &meshes)
+                .unwrap();
             let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
             near(pixel(&rgba, 64, 32, 32), expected);
         }
@@ -758,11 +813,13 @@ mod tests {
         ];
         let mut model = painter
             .load_model(
-                vec![
+                [
                     DecodedTexture::new(2, 1, vec![255, 255, 255, 0, 255, 255, 255, 255]),
                     DecodedTexture::new(1, 1, vec![255, 0, 0, 255]),
                     DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
-                ],
+                ]
+                .into_iter()
+                .map(Ok),
                 &meshes,
             )
             .unwrap();
@@ -777,6 +834,25 @@ mod tests {
                 "{center:?}"
             );
         }
+        // Two half-opaque mask sources compose to 3/4 coverage in R8.
+        let meshes = [
+            quad(0, 0, 0.0, 0.0, vec![]),
+            quad(0, 0, 0.0, 1.0, vec![]),
+            quad(1, 0, 1.0, 2.0, vec![0, 1]),
+        ];
+        let mut model = painter
+            .load_model(
+                [
+                    DecodedTexture::new(1, 1, vec![255, 255, 255, 128]),
+                    DecodedTexture::new(1, 1, vec![255, 0, 0, 255]),
+                ]
+                .into_iter()
+                .map(Ok),
+                &meshes,
+            )
+            .unwrap();
+        let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
+        near(pixel(&rgba, 64, 32, 32), [192, 0, 0, 192]);
         painter
             .set_background(&[0xffff0000, 0xff0000ff], 1, 2)
             .unwrap();

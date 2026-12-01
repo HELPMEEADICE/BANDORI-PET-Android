@@ -1,29 +1,45 @@
 package com.bandori.pet.ui
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlin.math.max
 
-internal object ImageBitmapCache {
+internal object ImageBitmapCache : ComponentCallbacks2 {
+    private var registered = false
     private val cache = object : LruCache<String, ImageBitmap>(cacheSizeKb()) {
-        override fun sizeOf(key: String, value: ImageBitmap): Int = ((value.width.toLong() * value.height.toLong() * 4L) / 1024L)
-            .coerceAtLeast(1L)
-            .coerceAtMost(Int.MAX_VALUE.toLong())
-            .toInt()
+        override fun sizeOf(key: String, value: ImageBitmap): Int = allocationKb(value)
     }
     private val missing = LruCache<String, Boolean>(MAX_MISSING_ENTRIES)
 
     operator fun get(key: String): ImageBitmap? = cache.get(key)
 
-    fun put(key: String, bitmap: ImageBitmap) {
+    @Synchronized
+    fun put(context: Context, key: String, bitmap: ImageBitmap) {
+        if (!registered) {
+            context.applicationContext.registerComponentCallbacks(this)
+            registered = true
+        }
         missing.remove(key)
-        cache.put(key, bitmap)
+        if (allocationKb(bitmap) <= cache.maxSize()) cache.put(key, bitmap) else cache.remove(key)
     }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cache.evictAll()
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onLowMemory() = cache.evictAll()
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
     fun isKnownMissing(key: String): Boolean = missing.get(key) == true
 
@@ -34,6 +50,8 @@ internal object ImageBitmapCache {
     private fun cacheSizeKb(): Int = (Runtime.getRuntime().maxMemory() / 1024L / 16L)
         .coerceIn(8L * 1024L, 32L * 1024L)
         .toInt()
+
+    private fun allocationKb(bitmap: ImageBitmap): Int = ((bitmap.asAndroidBitmap().allocationByteCount.toLong() + 1023) / 1024).toInt().coerceAtLeast(1)
 
     private const val MAX_MISSING_ENTRIES = 256
 }

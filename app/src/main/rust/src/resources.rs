@@ -1,5 +1,6 @@
 //! Resource access shared by loose APK assets and in-memory Zstd archives.
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 pub fn normalize_resource_path(path: &str) -> String {
     let path = path.replace('\\', "/");
@@ -46,15 +47,12 @@ impl Resources {
         normalize_resource_path(&format!("{}/{file}", self.directory))
     }
 
-    pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+    pub fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, String> {
         let path = normalize_resource_path(path);
         if let Some(bytes) = self.files.get(&path) {
-            return Ok(bytes.clone());
+            return Ok(Cow::Borrowed(bytes));
         }
-        if path.starts_with("archive://") {
-            return Err(format!("模型归档中缺少资源: {path}"));
-        }
-        std::fs::read(&path).map_err(|error| format!("读取 {path} 失败: {error}"))
+        read_file(&path).map(Cow::Owned)
     }
 
     // Binary models and decoded PNGs are no longer needed in the archive map.
@@ -62,13 +60,33 @@ impl Resources {
         let path = normalize_resource_path(path);
         self.files
             .remove(&path)
-            .map_or_else(|| self.read(&path), Ok)
+            .map_or_else(|| read_file(&path), Ok)
     }
 
-    pub fn text(&self, path: &str) -> Result<String, String> {
-        String::from_utf8(self.read(path)?)
-            .map_err(|error| format!("资源 {path} 不是 UTF-8: {error}"))
+    pub fn text(&self, path: &str) -> Result<Cow<'_, str>, String> {
+        match self.read(path)? {
+            Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(|error| format!("资源 {path} 不是 UTF-8: {error}")),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|error| format!("资源 {path} 不是 UTF-8: {error}")),
+        }
     }
+
+    pub fn retain_paths<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        if !self.files.is_empty() {
+            let paths: HashSet<_> = paths.collect();
+            self.files.retain(|path, _| paths.contains(path.as_str()));
+        }
+    }
+}
+
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    if path.starts_with("archive://") {
+        return Err(format!("模型归档中缺少资源: {path}"));
+    }
+    std::fs::read(path).map_err(|error| format!("读取 {path} 失败: {error}"))
 }
 
 #[cfg(test)]
@@ -105,6 +123,6 @@ mod tests {
         );
         assert_eq!(store.take("archive://a/texture.png").unwrap(), [1, 2]);
         assert!(store.read("archive://a/texture.png").is_err());
-        assert_eq!(store.read("archive://a/idle.mtn").unwrap(), [3]);
+        assert_eq!(store.read("archive://a/idle.mtn").unwrap().as_ref(), [3]);
     }
 }

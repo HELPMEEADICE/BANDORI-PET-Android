@@ -96,7 +96,7 @@ impl VulkanSurface {
 
     pub fn load_model(
         &mut self,
-        textures: Vec<DecodedTexture>,
+        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<(), String> {
         self.model = Some(self.painter.load_model(textures, meshes)?);

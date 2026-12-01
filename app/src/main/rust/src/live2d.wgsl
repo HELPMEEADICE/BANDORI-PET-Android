@@ -32,10 +32,13 @@ fn vertex(
 @fragment
 fn color(input: VertexOutput) -> @location(0) vec4f {
     let texel = textureSample(color_texture, linear_sampler, input.uv);
-    // Sample in uniform control flow. Unmasked drawables bind a white texture.
-    let mask = textureSample(mask_texture, linear_sampler, input.mask_uv).a;
-    let coverage = select(mask, 1.0 - mask, input.mask_mode == 2u);
-    let alpha = texel.a * input.multiply_opacity.a * select(coverage, 1.0, input.mask_mode == 0u);
+    var coverage = 1.0;
+    if input.mask_mode != 0u {
+        // Mask targets have exactly one mip level.
+        let mask = textureSampleLevel(mask_texture, linear_sampler, input.mask_uv, 0.0).r;
+        coverage = select(mask, 1.0 - mask, input.mask_mode == 2u);
+    }
+    let alpha = texel.a * input.multiply_opacity.a * coverage;
     let tinted = texel.rgb * input.multiply_opacity.rgb;
     let rgb = tinted + input.screen - tinted * input.screen;
     return vec4f(rgb * alpha, alpha);

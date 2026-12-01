@@ -77,6 +77,7 @@ import com.bandori.pet.ui.formatTransferSpeed
 import com.bandori.pet.ui.isMoc3
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -673,13 +674,13 @@ fun AssetImage(path: String?, reloadKey: Int = 0, modifier: Modifier, contentSca
         val key = cacheKey ?: return@LaunchedEffect
         if (bitmap != null || ImageBitmapCache.isKnownMissing(key)) return@LaunchedEffect
         val decoded = path?.let {
-            withContext(Dispatchers.IO) {
+            withContext(modelImageDispatcher) {
                 SampledImageDecoder.decodeAsset(appContext, it, MODEL_IMAGE_MAX_EDGE)
-                    ?: ZstModelArchive.readLogicalPath(appContext, it)
+                    ?: ZstModelArchive.readLogicalPath(appContext, it) { ensureActive() }
                         ?.let { bytes -> SampledImageDecoder.decodeBytes(bytes, MODEL_IMAGE_MAX_EDGE) }
             }
         }
-        if (decoded == null) ImageBitmapCache.markMissing(key) else ImageBitmapCache.put(key, decoded)
+        if (decoded == null) ImageBitmapCache.markMissing(key) else ImageBitmapCache.put(appContext, key, decoded)
         bitmap = decoded
     }
     if (bitmap != null) {
@@ -708,3 +709,4 @@ fun AssetImage(path: String?, reloadKey: Int = 0, modifier: Modifier, contentSca
 }
 
 private const val MODEL_IMAGE_MAX_EDGE = 640
+private val modelImageDispatcher = Dispatchers.IO.limitedParallelism(2)

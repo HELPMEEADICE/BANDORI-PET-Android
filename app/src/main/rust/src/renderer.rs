@@ -562,7 +562,7 @@ impl Backend {
 
     fn load_model(
         &mut self,
-        textures: Vec<DecodedTexture>,
+        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<(), String> {
         match self {
@@ -678,7 +678,8 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
             model = None;
             backend.clear_model();
             let result = PetModel::load(&request.path, request.resources).and_then(|mut pet| {
-                backend.load_model(pet.take_textures(), pet.meshes())?;
+                let (textures, meshes) = pet.prepare_upload();
+                backend.load_model(textures, meshes)?;
                 Ok(pet)
             });
             match result {

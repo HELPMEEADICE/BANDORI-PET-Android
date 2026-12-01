@@ -113,9 +113,10 @@ class DataRepository(private val context: Context) {
         }
 
         val characterBase = "models/${character.id}"
+        val archivedManifests = ZstModelArchive.modelManifests(context, character.id)
         val localCostumes = (
             runCatching { context.assets.list(characterBase).orEmpty().toList() }
-                .getOrDefault(emptyList()) + ZstModelArchive.listCostumes(context, character.id)
+                .getOrDefault(emptyList()) + archivedManifests.keys.filter { '/' !in it }
             ).distinct().sorted()
         for (costumeId in localCostumes) {
             if (!costumeChoices.containsKey(costumeId)) {
@@ -125,40 +126,24 @@ class DataRepository(private val context: Context) {
 
         costumeChoices.mapNotNull { (costumeId, costumeName) ->
             val base = "$characterBase/$costumeId"
-            val modelJson = findModelJson(base)
-            val model3Json = findModel3Json(base)
-            val modelPath = when {
-                modelJson != null -> modelJson
-                model3Json != null -> model3Json
-                else -> null
-            }
-            modelPath?.let {
+            val bundled = runCatching { context.assets.list(base).orEmpty() }.getOrNull().orEmpty()
+            val archived = archivedManifests[costumeId].orEmpty()
+            val manifest = bundled.firstOrNull { it == "model.json" }
+                ?: bundled.firstOrNull { it.endsWith(".model.json") }
+                ?: archived.firstOrNull { it == "model.json" || it.endsWith(".model.json") }
+                ?: bundled.firstOrNull { it.endsWith(".model3.json") }
+                ?: archived.firstOrNull { it.endsWith(".model3.json") }
+            manifest?.let {
                 ModelChoice(
                     characterId = character.id,
                     characterName = character.display,
                     costumeId = costumeId,
                     costumeName = costumeName,
-                    modelAssetPath = it,
+                    modelAssetPath = "$base/$it",
                 )
             }
         }.also { cachedModels[character.id] = it }
     }
-
-    private fun findModelJson(base: String): String? = runCatching {
-        val files = context.assets.list(base).orEmpty()
-        files.firstOrNull { it == "model.json" }
-            ?: files.firstOrNull { it.endsWith(".model.json") && !it.endsWith(".model3.json") }
-    }.getOrNull()?.let { "$base/$it" }
-        ?: ZstModelArchive.listFiles(context, base)
-            .firstOrNull { it == "model.json" || (it.endsWith(".model.json") && !it.endsWith(".model3.json")) }
-            ?.let { "$base/$it" }
-
-    private fun findModel3Json(base: String): String? = runCatching {
-        context.assets.list(base).orEmpty().firstOrNull { it.endsWith(".model3.json") }?.let { "$base/$it" }
-    }.getOrNull()
-        ?: ZstModelArchive.listFiles(context, base)
-            .firstOrNull { it.endsWith(".model3.json") }
-            ?.let { "$base/$it" }
 
     private fun readAssetText(path: String): String = context.assets.open(path).bufferedReader().use { it.readText() }
 }
