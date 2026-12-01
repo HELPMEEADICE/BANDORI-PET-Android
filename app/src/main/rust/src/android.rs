@@ -345,17 +345,24 @@ pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_lookAt(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_setCameraGaze(
+pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_setCameraFacePose(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
     handle: jlong,
-    active: jboolean,
-    x: jfloat,
-    y: jfloat,
+    has_head: jboolean,
+    yaw: jfloat,
+    pitch: jfloat,
+    roll: jfloat,
+    has_eyes: jboolean,
+    eye_x: jfloat,
+    eye_y: jfloat,
 ) {
     jni_catch((), || {
         if let Some(renderer) = renderer(handle) {
-            renderer.set_camera_gaze((active == JNI_TRUE).then_some((x, y)));
+            renderer.set_camera_pose(
+                (has_head == JNI_TRUE).then_some([yaw, pitch, roll]),
+                (has_eyes == JNI_TRUE).then_some([eye_x, eye_y]),
+            );
         }
     });
 }

@@ -13,13 +13,18 @@ internal data class GazeDirection(val x: Float, val y: Float) {
             // for both before projecting onto axes that rotate with each eye.
             fun point(index: Int): Offset = landmarks[index].let { Offset(it.x() * aspectRatio, it.y()) }
 
-            val right = eyeDirection(point(33), point(133), point(159), point(145), point(468)) ?: return null
-            val left = eyeDirection(point(362), point(263), point(386), point(374), point(473)) ?: return null
+            val right = eyeDirection(point(33), point(133), point(159), point(145), point(468))
+            val left = eyeDirection(point(362), point(263), point(386), point(374), point(473))
+            val direction = when {
+                right == null -> left ?: return null
+                left == null -> right
+                else -> (right + left) / 2f
+            }
 
             // CameraX analysis frames from the front camera are unmirrored.
             return GazeDirection(
-                x = (-(right.x + left.x) * 2.5f).coerceIn(-1f, 1f),
-                y = (-(right.y + left.y) * 4f).coerceIn(-1f, 1f),
+                x = (-direction.x * 5f).coerceIn(-1f, 1f),
+                y = (-direction.y * 8f).coerceIn(-1f, 1f),
             )
         }
 

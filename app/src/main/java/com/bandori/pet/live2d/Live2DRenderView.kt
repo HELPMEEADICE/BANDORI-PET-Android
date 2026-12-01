@@ -160,8 +160,20 @@ class Live2DRenderView @JvmOverloads constructor(
         gazeFollowEnabled = enabled
     }
 
-    internal fun setCameraGaze(direction: GazeDirection?) {
-        if (handle != 0L) NativeLive2D.setCameraGaze(handle, direction != null, direction?.x ?: 0f, direction?.y ?: 0f)
+    internal fun setCameraFacePose(pose: CameraFacePose?) {
+        if (handle == 0L) return
+        val head = pose?.head
+        val eyes = pose?.eyes
+        NativeLive2D.setCameraFacePose(
+            handle,
+            head != null,
+            head?.yaw ?: 0f,
+            head?.pitch ?: 0f,
+            head?.roll ?: 0f,
+            eyes != null,
+            eyes?.x ?: 0f,
+            eyes?.y ?: 0f,
+        )
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
