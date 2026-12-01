@@ -72,11 +72,13 @@ internal class CameraGazeTracking(
                 if (closed || timestampMillis < nextFrameMillis) return
                 nextFrameMillis = timestampMillis + 66
 
+                val firstFrame = landmarker == null
                 val detector = landmarker ?: createLandmarker().also { landmarker = it }
                 val bitmap = image.toBitmap()
                 try {
                     BitmapImageBuilder(bitmap).build().use { frame ->
                         val landmarks = detector.detectForVideo(frame, timestampMillis).faceLandmarks().firstOrNull()
+                        if (firstFrame) Log.d("CameraGazeTracking", "Processed first front camera frame")
                         landmarks?.let { GazeDirection.fromLandmarks(it, bitmap.width.toFloat() / bitmap.height) }
                     }
                 } finally {
