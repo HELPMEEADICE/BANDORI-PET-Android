@@ -46,7 +46,7 @@ for version in ("base","head"):
     exe = next(r["executable"] for r in records if r.get("executable") and r["target"]["name"]=="bandoripet")
     binaries[version] = tmp / f"probe-{version}"
     shutil.copy2(exe,binaries[version])
-    runs[version] = {"moc2":[], "moc3":[]}
+    runs[version] = {b+"-"+a:[] for b in ("gles","vulkan") for a in ("moc2","moc3")}
 for i in range(5):
     for version in (("base","head") if i%2==0 else ("head","base")):
         for asset,model in (("moc2",model2/"kasumi2.model.json"),("moc3",model3)):
@@ -57,19 +57,20 @@ for i in range(5):
             metrics = next(line.split() for line in logs.splitlines() if line.startswith("METRICS "))
             if i == 2:
                 print(version,asset,"\n"+"\n".join(line for line in logs.splitlines() if line.startswith(("STAGE ","ATLAS "))),flush=True)
-            runs[version][asset].append(list(map(float, metrics[2:])))
-            if i == 0:
-                subprocess.run([binaries[version],"--exact","vulkan::tests::compare_vulkan_fixture_pixels","--nocapture"],env=env,check=True)
+            runs[version]["gles-"+asset].append(list(map(float, metrics[2:])))
+            logs = subprocess.check_output([binaries[version],"--exact","vulkan::tests::compare_vulkan_fixture_pixels","--nocapture"],env=env,text=True)
+            metrics = next(line.split() for line in logs.splitlines() if line.startswith("METRICS "))
+            runs[version]["vulkan-"+asset].append(list(map(float, metrics[2:])))
     base_pixels = tmp/f"pixels-base-{i}"
     head_pixels = tmp/f"pixels-head-{i}"
     files = sorted(p.name for p in base_pixels.glob("*.rgba"))
-    assert len(files)==(24 if i==0 else 12) and files==sorted(p.name for p in head_pixels.glob("*.rgba"))
+    assert len(files)==24 and files==sorted(p.name for p in head_pixels.glob("*.rgba"))
     for name in files:
         a,b=(base_pixels/name).read_bytes(),(head_pixels/name).read_bytes()
         assert a==b, f"{name}: {sum(x!=y for x,y in zip(a,b))} RGBA bytes differ"
 print("All 12 GLES and 12 Vulkan full RGBA frames match.")
 rows = ["|Model|Version|Load and upload (ms)|Median animated frame (ms)|Peak process RSS (MiB)|","|---|---|---:|---:|---:|"]
-for asset in ("moc2","moc3"):
+for asset in runs["base"]:
     for version in ("base","head"):
         timings = runs[version][asset]
         load, frame, peak = (statistics.median(x[col] for x in timings) for col in range(3))
@@ -77,5 +78,5 @@ for asset in ("moc2","moc3"):
 summary = "\n".join(rows)
 print(summary)
 with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
-    print("256 × 256 Mesa software GLES, 5 fresh processes per model and version, same Neocari and Mesa. All 12 GLES and 12 Vulkan sampled RGBA frames match byte for byte.\n\n"+summary,file=f)
+    print("256 × 256 Mesa software GLES and Vulkan, 5 fresh processes per backend, model and version, same Neocari and Mesa. All 12 GLES and 12 Vulkan sampled RGBA frames match byte for byte.\n\n"+summary,file=f)
 
