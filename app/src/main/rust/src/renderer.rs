@@ -12,12 +12,12 @@ use neocari::moc3::Moc3DrawableMesh;
 use crate::ffi;
 use crate::framing;
 use crate::gles::ModelRenderer;
-use crate::model::{CameraGaze, PetModel};
+use crate::model::{FaceTracking, PetModel};
 use crate::overlays::{BackgroundRenderer, FpsRenderer};
 use crate::vulkan_surface::VulkanSurface;
 
 const GAZE_FOLLOW_EASING_PER_SECOND: f32 = 8.0;
-const CAMERA_GAZE_TIMEOUT: Duration = Duration::from_millis(250);
+const CAMERA_POSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -46,6 +46,12 @@ struct BackgroundRequest {
     height: i32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CameraPose {
+    head: Option<[f32; 3]>,
+    eyes: Option<[f32; 2]>,
+}
+
 struct ControlState {
     running: bool,
     paused: bool,
@@ -63,7 +69,7 @@ struct ControlState {
     pending_touch: Option<(f32, f32)>,
     pending_look_at: bool,
     look_at: (f32, f32),
-    camera_gaze: Option<((f32, f32), Instant)>,
+    camera_pose: Option<(CameraPose, Instant)>,
     pending_transform: bool,
     transform: (f32, f32, f32),
     mouth_open: f32,
@@ -100,7 +106,7 @@ impl ControlState {
             pending_touch: None,
             pending_look_at: false,
             look_at: (0.5, 0.5),
-            camera_gaze: None,
+            camera_pose: None,
             pending_transform: false,
             transform: (0.0, 0.0, 1.0),
             mouth_open: 0.0,
@@ -121,10 +127,11 @@ impl ControlState {
             touch: self.pending_touch.take(),
             should_look_at: self.pending_look_at,
             look_at: self.look_at,
-            camera_gaze: self
-                .camera_gaze
-                .filter(|(_, received)| received.elapsed() < CAMERA_GAZE_TIMEOUT)
-                .map(|(direction, _)| direction),
+            camera_pose: self
+                .camera_pose
+                .filter(|(_, received)| received.elapsed() < CAMERA_POSE_TIMEOUT)
+                .map(|(pose, _)| pose)
+                .unwrap_or_default(),
             transform: self.pending_transform.then_some(self.transform),
             mouth_open: self.mouth_open,
             mouth_form: self.mouth_form,
@@ -146,7 +153,7 @@ struct FrameCommands {
     touch: Option<(f32, f32)>,
     should_look_at: bool,
     look_at: (f32, f32),
-    camera_gaze: Option<(f32, f32)>,
+    camera_pose: CameraPose,
     transform: Option<(f32, f32, f32)>,
     mouth_open: f32,
     mouth_form: f32,
@@ -313,10 +320,15 @@ impl RendererHandle {
         state.pending_look_at = true;
     }
 
-    pub fn set_camera_gaze(&self, direction: Option<(f32, f32)>) {
-        lock_unpoisoned(&self.shared.control).camera_gaze = direction
-            .filter(|(x, y)| x.is_finite() && y.is_finite())
-            .map(|(x, y)| ((x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)), Instant::now()));
+    pub fn set_camera_pose(&self, head: Option<[f32; 3]>, eyes: Option<[f32; 2]>) {
+        let head = head
+            .filter(|values| values.iter().all(|value| value.is_finite()))
+            .map(|values| values.map(|value| value.clamp(-30.0, 30.0)));
+        let eyes = eyes
+            .filter(|values| values.iter().all(|value| value.is_finite()))
+            .map(|values| values.map(|value| value.clamp(-1.0, 1.0)));
+        lock_unpoisoned(&self.shared.control).camera_pose =
+            (head.is_some() || eyes.is_some()).then(|| (CameraPose { head, eyes }, Instant::now()));
     }
 
     pub fn play_action(&self, tag: String) {
@@ -637,7 +649,8 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
     let mut measured_fps = 0_i32;
     let mut look_at_active = false;
     let mut smoothed_look_at = (0.5_f32, 0.5_f32);
-    let mut camera_gaze = CameraGaze::default();
+    let mut tracking = FaceTracking::default();
+    let mut reported_tracking = false;
 
     while let Some((commands, resumed)) = shared.next_frame() {
         let frame_started = Instant::now();
@@ -646,7 +659,7 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
             fps_sample_start = frame_started;
             frames_since_sample = 0;
             measured_fps = 0;
-            camera_gaze = CameraGaze::default();
+            tracking = FaceTracking::default();
         }
         // Process commands taken on resume too; skipping them loses model loads.
         let delta_seconds = frame_started
@@ -673,6 +686,7 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
                     model = Some(loaded);
                     look_at_active = false;
                     smoothed_look_at = (0.5, 0.5);
+                    reported_tracking = false;
                 }
                 Err(error) => shared.set_error(format!("Neocari 加载模型失败: {error}")),
             }
@@ -691,21 +705,16 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
                 look_at_active = false;
             }
         }
-        if let Some((x, y)) = commands.camera_gaze {
-            if camera_gaze.weight == 0.0 {
-                camera_gaze.direction = (x, y);
-            } else {
-                camera_gaze.direction.0 += (x - camera_gaze.direction.0) * easing;
-                camera_gaze.direction.1 += (y - camera_gaze.direction.1) * easing;
-            }
-            camera_gaze.weight += (1.0 - camera_gaze.weight) * easing;
-        } else {
-            camera_gaze.weight *= 1.0 - easing;
-            if camera_gaze.weight < 0.001 {
-                camera_gaze.weight = 0.0;
-            }
-        }
+        tracking.head.advance(commands.camera_pose.head, easing);
+        tracking.eyes.advance(commands.camera_pose.eyes, easing);
         let model_frame = model.as_mut().map(|pet| {
+            if !reported_tracking && (tracking.head.weight > 0.0 || tracking.eyes.weight > 0.0) {
+                let (head, eyes) = pet.tracking_parameter_counts();
+                ffi::log_info(&format!(
+                    "Camera pose reached model: {head}/3 head axes, {eyes}/2 eye axes"
+                ));
+                reported_tracking = true;
+            }
             let matrix = framing::transform(
                 pet.bounds(),
                 pet.flips_y(),
@@ -725,7 +734,7 @@ fn render_loop(shared: &SharedState, window: &Arc<ffi::NativeWindow>) {
                 pet.update(
                     delta_seconds,
                     (commands.mouth_open, commands.mouth_form),
-                    camera_gaze,
+                    tracking,
                 ),
             );
             (pet.meshes(), matrix)

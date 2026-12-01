@@ -330,8 +330,8 @@ private fun Live2DRenderer(
         LifecycleResumeEffect(view, lifecycleOwner = lifecycleOwner) {
             val context = view.context
             val tracking = if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                CameraGazeTracking(view, lifecycleOwner, view::setCameraGaze) {
-                    view.setCameraGaze(null)
+                CameraGazeTracking(view, lifecycleOwner, view::setCameraFacePose) {
+                    view.setCameraFacePose(null)
                     Toast.makeText(context, I18n.t("settings_gaze_tracking_error"), Toast.LENGTH_SHORT).show()
                 }.also { it.start() }
             } else {
@@ -340,7 +340,7 @@ private fun Live2DRenderer(
             }
             onPauseOrDispose {
                 tracking?.close()
-                view.setCameraGaze(null)
+                view.setCameraFacePose(null)
             }
         }
     }

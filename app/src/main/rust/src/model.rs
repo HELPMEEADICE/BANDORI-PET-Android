@@ -16,6 +16,11 @@ use neocari::runtime::ModelRuntime;
 use crate::interaction::{self, Actions};
 use crate::resources::Resources;
 
+const MOC2_HEAD_IDS: [&str; 3] = ["PARAM_ANGLE_X", "PARAM_ANGLE_Y", "PARAM_ANGLE_Z"];
+const MOC2_EYE_IDS: [&str; 2] = ["PARAM_EYE_BALL_X", "PARAM_EYE_BALL_Y"];
+const MOC3_HEAD_IDS: [&str; 3] = ["ParamAngleX", "ParamAngleY", "ParamAngleZ"];
+const MOC3_EYE_IDS: [&str; 2] = ["ParamEyeBallX", "ParamEyeBallY"];
+
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -26,10 +31,49 @@ struct MotionRef {
     fade_out: f32,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct CameraGaze {
-    pub direction: (f32, f32),
+#[derive(Clone, Copy)]
+pub struct TrackingParameters<const N: usize> {
+    pub values: [f32; N],
     pub weight: f32,
+}
+
+impl<const N: usize> Default for TrackingParameters<N> {
+    fn default() -> Self {
+        Self {
+            values: [0.0; N],
+            weight: 0.0,
+        }
+    }
+}
+
+impl<const N: usize> TrackingParameters<N> {
+    pub fn advance(&mut self, target: Option<[f32; N]>, easing: f32) {
+        if let Some(target) = target {
+            if self.weight == 0.0 {
+                self.values = target;
+            } else {
+                for (value, target) in self.values.iter_mut().zip(target) {
+                    *value += (target - *value) * easing;
+                }
+            }
+            self.weight += (1.0 - self.weight) * easing;
+        } else {
+            self.weight *= 1.0 - easing;
+            if self.weight < 0.001 {
+                self.weight = 0.0;
+            }
+        }
+    }
+
+    fn blend(self, baseline: [f32; N]) -> [f32; N] {
+        std::array::from_fn(|i| baseline[i] + (self.values[i] - baseline[i]) * self.weight)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct FaceTracking {
+    pub head: TrackingParameters<3>,
+    pub eyes: TrackingParameters<2>,
 }
 
 enum Runtime {
@@ -62,7 +106,7 @@ impl Moc3Animation {
         dt: f32,
         drag: (f32, f32),
         mouth: (f32, f32),
-        gaze: CameraGaze,
+        tracking: FaceTracking,
     ) -> Option<()> {
         self.time += dt;
         let runtime = &mut self.runtime;
@@ -92,14 +136,16 @@ impl Moc3Animation {
         }
         // Screen y grows down; Cubism drag y grows up.
         let (x, y) = drag;
+        let [yaw, pitch, roll] = tracking.head.blend([x * 30.0, y * 30.0, -x * y * 10.0]);
+        let [eye_x, eye_y] = tracking.eyes.blend([x, y]);
         let phase = self.time * std::f32::consts::TAU;
         for (id, value) in [
-            ("ParamAngleX", x * 30.0),
-            ("ParamAngleY", y * 30.0),
-            ("ParamAngleZ", -x * y * 10.0),
+            (MOC3_HEAD_IDS[0], yaw),
+            (MOC3_HEAD_IDS[1], pitch),
+            (MOC3_HEAD_IDS[2], roll),
             ("ParamBodyAngleX", x * 9.0),
-            ("ParamEyeBallX", x + (gaze.direction.0 - x) * gaze.weight),
-            ("ParamEyeBallY", y + (gaze.direction.1 - y) * gaze.weight),
+            (MOC3_EYE_IDS[0], eye_x),
+            (MOC3_EYE_IDS[1], eye_y),
             ("ParamBreath", 0.5 + 0.5 * (phase / 3.2).sin()),
             ("ParamMouthOpenY", mouth.0),
             ("ParamMouthForm", mouth.1),
@@ -333,6 +379,31 @@ impl PetModel {
         self.drag = ((x - 0.5) * 2.0, (0.5 - y) * 2.0);
     }
 
+    pub fn tracking_parameter_counts(&self) -> (usize, usize) {
+        match &self.runtime {
+            Runtime::Moc2(runtime) => (
+                MOC2_HEAD_IDS
+                    .iter()
+                    .filter(|id| runtime.parameter_index(id).is_some())
+                    .count(),
+                MOC2_EYE_IDS
+                    .iter()
+                    .filter(|id| runtime.parameter_index(id).is_some())
+                    .count(),
+            ),
+            Runtime::Moc3(animation) => (
+                MOC3_HEAD_IDS
+                    .iter()
+                    .filter(|id| animation.runtime.parameter_index(id).is_some())
+                    .count(),
+                MOC3_EYE_IDS
+                    .iter()
+                    .filter(|id| animation.runtime.parameter_index(id).is_some())
+                    .count(),
+            ),
+        }
+    }
+
     fn start_motion(&mut self, group: &str, looping: bool) -> Result<bool, String> {
         let Some(reference) = self.motions.get(group) else {
             return Ok(false);
@@ -435,7 +506,12 @@ impl PetModel {
         Ok(())
     }
 
-    pub fn update(&mut self, dt: f32, mouth: (f32, f32), gaze: CameraGaze) -> Result<(), String> {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        mouth: (f32, f32),
+        tracking: FaceTracking,
+    ) -> Result<(), String> {
         let finished = match &mut self.runtime {
             Runtime::Moc2(runtime) => {
                 runtime.set_drag(self.drag.0, self.drag.1);
@@ -445,17 +521,15 @@ impl PetModel {
                     .update_with_parameters(dt, |runtime| {
                         runtime.set_parameter("PARAM_MOUTH_OPEN_Y", mouth.0);
                         runtime.set_parameter("PARAM_MOUTH_FORM", mouth.1);
-                        if gaze.weight > 0.0 {
-                            runtime.set_parameter_weighted(
-                                "PARAM_EYE_BALL_X",
-                                gaze.direction.0,
-                                gaze.weight,
-                            );
-                            runtime.set_parameter_weighted(
-                                "PARAM_EYE_BALL_Y",
-                                gaze.direction.1,
-                                gaze.weight,
-                            );
+                        if tracking.head.weight > 0.0 {
+                            for (id, value) in MOC2_HEAD_IDS.into_iter().zip(tracking.head.values) {
+                                runtime.set_parameter_weighted(id, value, tracking.head.weight);
+                            }
+                        }
+                        if tracking.eyes.weight > 0.0 {
+                            for (id, value) in MOC2_EYE_IDS.into_iter().zip(tracking.eyes.values) {
+                                runtime.set_parameter_weighted(id, value, tracking.eyes.weight);
+                            }
                         }
                     })
                     .ok_or("Neocari MOC2 动画更新失败")?;
@@ -463,7 +537,7 @@ impl PetModel {
             }
             Runtime::Moc3(animation) => {
                 animation
-                    .update(dt, self.drag, mouth, gaze)
+                    .update(dt, self.drag, mouth, tracking)
                     .ok_or("Neocari MOC3 动画更新失败")?;
                 let finished = animation
                     .player

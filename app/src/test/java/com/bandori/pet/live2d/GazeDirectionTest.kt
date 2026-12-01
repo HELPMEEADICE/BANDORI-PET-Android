@@ -28,6 +28,15 @@ class GazeDirectionTest {
         assertNull(GazeDirection.fromLandmarks(eyes(lidOffset = 0.005f), 1f))
     }
 
+    @Test
+    fun aSingleVisibleEyeCanDriveTracking() {
+        val landmarks = eyes(irisX = -0.02f).toMutableList()
+        landmarks[386] = landmarks[374]
+
+        val gaze = requireNotNull(GazeDirection.fromLandmarks(landmarks, 1f))
+        assertEquals(0.5f, gaze.x, 0.001f)
+    }
+
     private fun eyes(irisX: Float = 0f, irisY: Float = 0f, lidOffset: Float = 0.03f): List<NormalizedLandmark> {
         val landmarks = MutableList(478) { NormalizedLandmark.create(0f, 0f, 0f) }
         fun setEye(center: Float, start: Int, end: Int, top: Int, bottom: Int, iris: Int) {

@@ -59,7 +59,7 @@
     "settings_gaze_on": "Live2Dや壁紙をクリックすると、モデルがタッチ位置を見ます。",
     "settings_gaze_off": "オフの場合、クリックはモーションのみをトリガーします。",
     "settings_gaze_tracking": "アイトラッキング",
-    "settings_gaze_tracking_desc": "Live2D 画面でモデルの目があなたの視線を追います。フロントカメラの映像は端末内で処理されます。",
+    "settings_gaze_tracking_desc": "Live2D 画面でモデルがあなたの頭の動きと視線を追います。フロントカメラの映像は端末内で処理されます。",
     "settings_gaze_tracking_no_camera": "この機能にはフロントカメラが必要です。",
     "settings_gaze_tracking_permission": "アイトラッキングにはカメラへのアクセス許可が必要です。",
     "settings_gaze_tracking_error": "アイトラッキングを開始できませんでした。フロントカメラが使用可能か確認してください。",

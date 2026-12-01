@@ -18,3 +18,11 @@
     <init>(int, byte[]);
 }
 -keep class com.google.mediapipe.framework.ProtoUtil$SerializedMessage { *; }
+
+# Protobuf Lite resolves generated message fields by their original names at runtime.
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
+    <fields>;
+}
+
+# Flogger finds the logging class from stack frames during MediaPipe initialization.
+-keep class com.google.common.flogger.** { *; }
