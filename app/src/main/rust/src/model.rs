@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use neocari::assets::DecodedTexture;
 use neocari::expression::ExpressionManager;
 use neocari::json::{Expression3, Model3, Motion3, Physics3, Pose3};
 use neocari::moc2::{
@@ -15,11 +14,23 @@ use neocari::runtime::ModelRuntime;
 
 use crate::interaction::{self, Actions};
 use crate::resources::Resources;
+use crate::texture::UploadTexture;
 
 const MOC2_HEAD_IDS: [&str; 3] = ["PARAM_ANGLE_X", "PARAM_ANGLE_Y", "PARAM_ANGLE_Z"];
 const MOC2_EYE_IDS: [&str; 2] = ["PARAM_EYE_BALL_X", "PARAM_EYE_BALL_Y"];
 const MOC3_HEAD_IDS: [&str; 3] = ["ParamAngleX", "ParamAngleY", "ParamAngleZ"];
 const MOC3_EYE_IDS: [&str; 2] = ["ParamEyeBallX", "ParamEyeBallY"];
+const MOC3_OVERRIDE_IDS: [&str; 9] = [
+    MOC3_HEAD_IDS[0],
+    MOC3_HEAD_IDS[1],
+    MOC3_HEAD_IDS[2],
+    "ParamBodyAngleX",
+    MOC3_EYE_IDS[0],
+    MOC3_EYE_IDS[1],
+    "ParamBreath",
+    "ParamMouthOpenY",
+    "ParamMouthForm",
+];
 
 fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -81,11 +92,22 @@ enum Runtime {
     Moc3(Box<Moc3Animation>),
 }
 
+impl Runtime {
+    fn meshes(&self) -> &[Moc3DrawableMesh] {
+        match self {
+            Self::Moc2(runtime) => runtime.meshes(),
+            Self::Moc3(animation) => animation.runtime.meshes(),
+        }
+    }
+}
+
 struct Moc3Animation {
     runtime: ModelRuntime,
-    player: Option<MotionPlayer>,
+    players: Vec<(String, MotionPlayer)>,
+    active_player: Option<usize>,
     expressions: ExpressionManager,
-    eye_ids: Vec<String>,
+    override_indices: [Option<usize>; MOC3_OVERRIDE_IDS.len()],
+    blink_indices: Vec<usize>,
     time: f32,
     fade_from: Vec<f32>,
     fade_parts: Vec<Option<f32>>,
@@ -94,11 +116,41 @@ struct Moc3Animation {
 
 impl Moc3Animation {
     fn begin_fade(&mut self) {
-        self.fade_from = self.runtime.parameter_values().to_vec();
-        self.fade_parts = (0..self.runtime.part_count())
-            .map(|i| self.runtime.part_opacity_override_by_index(i))
-            .collect();
+        self.fade_from.clear();
+        self.fade_from
+            .extend_from_slice(self.runtime.parameter_values());
+        self.fade_parts.clear();
+        self.fade_parts.extend(
+            (0..self.runtime.part_count()).map(|i| self.runtime.part_opacity_override_by_index(i)),
+        );
         self.fade_elapsed = 0.0;
+    }
+
+    fn start_motion(
+        &mut self,
+        path: &str,
+        looping: bool,
+        resources: &Resources,
+    ) -> Result<(), String> {
+        let index = if let Some(index) = self
+            .players
+            .iter()
+            .position(|(file, player)| file == path && player.is_looping() == looping)
+        {
+            self.players[index].1.restart();
+            index
+        } else {
+            let motion = match self.players.iter().find(|(file, _)| file == path) {
+                Some((_, player)) => player.motion().clone(),
+                None => Motion3::from_json_str(&resources.text(path)?).map_err(message)?,
+            };
+            self.players
+                .push((path.to_owned(), MotionPlayer::with_looping(motion, looping)));
+            self.players.len() - 1
+        };
+        self.begin_fade();
+        self.active_player = Some(index);
+        Ok(())
     }
 
     fn update(
@@ -112,7 +164,8 @@ impl Moc3Animation {
         let runtime = &mut self.runtime;
         runtime.reset_parameters();
         runtime.reset_part_opacities();
-        if let Some(player) = self.player.as_mut() {
+        if let Some(index) = self.active_player {
+            let player = &mut self.players[index].1;
             player.tick(dt);
             player.apply(runtime);
         }
@@ -139,18 +192,21 @@ impl Moc3Animation {
         let [yaw, pitch, roll] = tracking.head.blend([x * 30.0, y * 30.0, -x * y * 10.0]);
         let [eye_x, eye_y] = tracking.eyes.blend([x, y]);
         let phase = self.time * std::f32::consts::TAU;
-        for (id, value) in [
-            (MOC3_HEAD_IDS[0], yaw),
-            (MOC3_HEAD_IDS[1], pitch),
-            (MOC3_HEAD_IDS[2], roll),
-            ("ParamBodyAngleX", x * 9.0),
-            (MOC3_EYE_IDS[0], eye_x),
-            (MOC3_EYE_IDS[1], eye_y),
-            ("ParamBreath", 0.5 + 0.5 * (phase / 3.2).sin()),
-            ("ParamMouthOpenY", mouth.0),
-            ("ParamMouthForm", mouth.1),
-        ] {
-            runtime.set_parameter_override(id, value);
+        let values = [
+            yaw,
+            pitch,
+            roll,
+            x * 9.0,
+            eye_x,
+            eye_y,
+            0.5 + 0.5 * (phase / 3.2).sin(),
+            mouth.0,
+            mouth.1,
+        ];
+        for (index, value) in self.override_indices.into_iter().zip(values) {
+            if let Some(index) = index {
+                runtime.set_parameter_override_by_index(index, value);
+            }
         }
         // A brief close/open cycle every four seconds, independent of frame rate.
         let blink_phase = self.time % 4.0;
@@ -159,8 +215,8 @@ impl Moc3Animation {
         } else {
             1.0
         };
-        for id in &self.eye_ids {
-            runtime.set_parameter_override(id, eye_open);
+        for &index in &self.blink_indices {
+            runtime.set_parameter_override_by_index(index, eye_open);
         }
         runtime.apply_parameter_overrides();
         runtime.apply_physics(dt);
@@ -172,11 +228,10 @@ impl Moc3Animation {
 pub struct PetModel {
     runtime: Runtime,
     resources: Resources,
-    textures: Vec<DecodedTexture>,
+    texture_paths: Vec<String>,
     motions: BTreeMap<String, MotionRef>,
     expressions: BTreeMap<String, String>,
     moc2_motions: HashMap<String, Arc<Moc2Motion>>,
-    moc3_motions: HashMap<String, Motion3>,
     actions: Actions,
     idle: Option<String>,
     hit_areas: Vec<(String, usize)>,
@@ -193,6 +248,7 @@ impl PetModel {
         let mut hit_areas = Vec::new();
         let (runtime, texture_files) = if path.to_ascii_lowercase().ends_with(".model3.json") {
             let model = Model3::from_json_str(&source).map_err(message)?;
+            drop(source);
             let bytes = resources.take(&resources.resolve(model.moc()))?;
             let meshes = Moc3ArtMeshes::parse(&bytes).map_err(message)?;
             let keyforms = Moc3ArtMeshKeyforms::parse(&bytes).map_err(message)?;
@@ -225,7 +281,7 @@ impl PetModel {
                     motions.insert(
                         group.clone(),
                         MotionRef {
-                            file: reference.file().to_owned(),
+                            file: resources.resolve(reference.file()),
                             fade_in: 500.0,
                             fade_out: 500.0,
                         },
@@ -233,7 +289,10 @@ impl PetModel {
                 }
             }
             for reference in model.expressions() {
-                expressions.insert(reference.name().to_owned(), reference.file().to_owned());
+                expressions.insert(
+                    reference.name().to_owned(),
+                    resources.resolve(reference.file()),
+                );
             }
             let mut eye_ids: Vec<_> = model
                 .groups()
@@ -257,12 +316,19 @@ impl PetModel {
                     hit_areas.push((area.name().to_owned(), index));
                 }
             }
+            let override_indices = MOC3_OVERRIDE_IDS.map(|id| runtime.parameter_index(id));
+            let blink_indices = eye_ids
+                .iter()
+                .filter_map(|id| runtime.parameter_index(id))
+                .collect();
             (
                 Runtime::Moc3(Box::new(Moc3Animation {
                     runtime,
-                    player: None,
+                    players: Vec::new(),
+                    active_player: None,
                     expressions: ExpressionManager::new(),
-                    eye_ids,
+                    override_indices,
+                    blink_indices,
                     time: 0.0,
                     fade_from: Vec::new(),
                     fade_parts: Vec::new(),
@@ -272,6 +338,7 @@ impl PetModel {
             )
         } else {
             let settings = Moc2Settings::from_json_str(&source).map_err(message)?;
+            drop(source);
             let file = settings.model_file().ok_or("MOC2 配置缺少 model 字段")?;
             let bytes = resources.take(&resources.resolve(file))?;
             let model = Moc2Model::from_bytes(&bytes).map_err(message)?;
@@ -306,7 +373,7 @@ impl PetModel {
                     motions.insert(
                         group.clone(),
                         MotionRef {
-                            file: reference.file().unwrap().to_owned(),
+                            file: resources.resolve(reference.file().unwrap()),
                             fade_in: reference.fade_in_ms(),
                             fade_out: reference.fade_out_ms(),
                         },
@@ -314,7 +381,10 @@ impl PetModel {
                 }
             }
             for reference in settings.expressions() {
-                expressions.insert(reference.name().to_owned(), reference.file().to_owned());
+                expressions.insert(
+                    reference.name().to_owned(),
+                    resources.resolve(reference.file()),
+                );
             }
             for area in settings.hit_areas() {
                 if let Some(index) = runtime.scene().drawable_index(area.id()) {
@@ -326,28 +396,25 @@ impl PetModel {
                 settings.texture_files().to_vec(),
             )
         };
-        let mut textures = Vec::with_capacity(texture_files.len());
-        for file in texture_files {
-            let path = resources.resolve(&file);
-            let bytes = resources.take(&path)?;
-            let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                .map_err(|error| format!("解码 {path} 失败: {error}"))?
-                .into_rgba8();
-            textures.push(DecodedTexture::new(
-                rgba.width(),
-                rgba.height(),
-                rgba.into_raw(),
-            ));
-        }
+        let texture_paths: Vec<_> = texture_files
+            .iter()
+            .map(|file| resources.resolve(file))
+            .collect();
+        resources.retain_paths(
+            texture_paths
+                .iter()
+                .map(String::as_str)
+                .chain(motions.values().map(|motion| motion.file.as_str()))
+                .chain(expressions.values().map(String::as_str)),
+        );
         let groups: Vec<_> = motions.keys().cloned().collect();
         let mut model = Self {
             runtime,
             resources,
-            textures,
+            texture_paths,
             motions,
             expressions,
             moc2_motions: HashMap::new(),
-            moc3_motions: HashMap::new(),
             actions: Actions::new(&groups),
             idle: interaction::default_group(&groups),
             hit_areas,
@@ -360,14 +427,19 @@ impl PetModel {
     }
 
     pub fn meshes(&self) -> &[Moc3DrawableMesh] {
-        match &self.runtime {
-            Runtime::Moc2(runtime) => runtime.meshes(),
-            Runtime::Moc3(animation) => animation.runtime.meshes(),
-        }
+        self.runtime.meshes()
     }
 
-    pub fn take_textures(&mut self) -> Vec<DecodedTexture> {
-        std::mem::take(&mut self.textures)
+    pub fn prepare_upload(
+        &mut self,
+    ) -> (
+        impl ExactSizeIterator<Item = Result<UploadTexture, String>> + '_,
+        &[Moc3DrawableMesh],
+    ) {
+        let textures = self
+            .resources
+            .textures(std::mem::take(&mut self.texture_paths));
+        (textures, self.runtime.meshes())
     }
     pub fn bounds(&self) -> [f32; 4] {
         self.bounds
@@ -408,36 +480,28 @@ impl PetModel {
         let Some(reference) = self.motions.get(group) else {
             return Ok(false);
         };
-        let path = self.resources.resolve(&reference.file);
+        let path = &reference.file;
         match &mut self.runtime {
             Runtime::Moc2(runtime) => {
-                let motion = match self.moc2_motions.get(group) {
+                let motion = match self.moc2_motions.get(path) {
                     Some(motion) => Arc::clone(motion),
                     None => {
                         let motion = Arc::new(
-                            Moc2Motion::from_bytes(&self.resources.read(&path)?)
-                                .map_err(message)?,
+                            Moc2Motion::from_bytes(&self.resources.read(path)?).map_err(message)?,
                         );
-                        self.moc2_motions
-                            .insert(group.to_owned(), Arc::clone(&motion));
+                        self.moc2_motions.insert(path.clone(), Arc::clone(&motion));
                         motion
                     }
                 };
                 runtime.start_motion(motion, reference.fade_in, reference.fade_out);
             }
             Runtime::Moc3(animation) => {
-                let motion = match self.moc3_motions.get(group) {
-                    Some(motion) => motion.clone(),
-                    None => {
-                        let motion = Motion3::from_json_str(&self.resources.text(&path)?)
-                            .map_err(message)?;
-                        self.moc3_motions.insert(group.to_owned(), motion.clone());
-                        motion
-                    }
-                };
-                animation.begin_fade();
-                animation.player = Some(MotionPlayer::with_looping(motion, looping));
+                animation.start_motion(path, looping, &self.resources)?;
             }
+        }
+        if !self.texture_paths.contains(path) && !self.expressions.values().any(|file| file == path)
+        {
+            self.resources.discard(path);
         }
         Ok(true)
     }
@@ -469,7 +533,7 @@ impl PetModel {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(tag) || key.eq_ignore_ascii_case(name));
         if let Some((_, file)) = expression {
-            let source = self.resources.text(&self.resources.resolve(file))?;
+            let source = self.resources.text(file)?;
             match &mut self.runtime {
                 Runtime::Moc2(runtime) => runtime.start_expression(Arc::new(
                     Moc2Expression::from_json_str(&source).map_err(message)?,
@@ -540,12 +604,11 @@ impl PetModel {
                     .update(dt, self.drag, mouth, tracking)
                     .ok_or("Neocari MOC3 动画更新失败")?;
                 let finished = animation
-                    .player
-                    .as_ref()
-                    .is_some_and(MotionPlayer::is_finished);
+                    .active_player
+                    .is_some_and(|index| animation.players[index].1.is_finished());
                 if finished {
                     animation.begin_fade();
-                    animation.player = None;
+                    animation.active_player = None;
                 }
                 finished
             }

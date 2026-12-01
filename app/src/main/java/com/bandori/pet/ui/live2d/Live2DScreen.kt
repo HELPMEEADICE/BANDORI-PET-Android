@@ -3,6 +3,7 @@ package com.bandori.pet.ui.live2d
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,6 +70,7 @@ import com.bandori.pet.ui.SampledImageDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -82,25 +85,29 @@ fun Live2DScreen(
     var status by remember(selectedModel) { mutableStateOf<String?>(null) }
     var locked by remember(selectedModel) { mutableStateOf(true) }
     var controlsVisible by remember(selectedModel) { mutableStateOf(true) }
-    var controlPulse by remember(selectedModel) { mutableStateOf(0) }
+    var lastInteraction by remember(selectedModel) { mutableLongStateOf(SystemClock.uptimeMillis()) }
     var chatExpanded by remember(selectedModel) { mutableStateOf(false) }
     val chatViewModel: Live2DChatViewModel = viewModel()
-    val chatState by chatViewModel.state.collectAsStateWithLifecycle()
+    val remoteCharacter by remember(chatViewModel) {
+        chatViewModel.state.map { state -> state.characterId.takeIf { state.backendMode == ChatBackendMode.Desktop } }
+    }.collectAsStateWithLifecycle(initialValue = null)
 
-    LaunchedEffect(chatState.backendMode, chatState.characterId) {
-        if (chatState.backendMode == ChatBackendMode.Desktop) {
-            chatState.characterId?.let(onRemoteCharacterSelected)
-        }
+    LaunchedEffect(remoteCharacter) {
+        remoteCharacter?.let(onRemoteCharacterSelected)
     }
 
     fun revealControls() {
         controlsVisible = true
-        controlPulse += 1
+        lastInteraction = SystemClock.uptimeMillis()
     }
 
-    LaunchedEffect(controlsVisible, controlPulse) {
+    LaunchedEffect(selectedModel, controlsVisible) {
         if (controlsVisible) {
-            delay(10_000)
+            while (true) {
+                val remaining = 10_000L - (SystemClock.uptimeMillis() - lastInteraction)
+                if (remaining <= 0) break
+                delay(remaining)
+            }
             controlsVisible = false
         }
     }
@@ -468,7 +475,7 @@ fun ContentUriImage(uri: String?, modifier: Modifier, contentScale: ContentScale
                 SampledImageDecoder.decodeContentUri(appContext, Uri.parse(it), BACKGROUND_IMAGE_MAX_EDGE)
             }
         }
-        if (decoded == null) ImageBitmapCache.markMissing(key) else ImageBitmapCache.put(key, decoded)
+        if (decoded == null) ImageBitmapCache.markMissing(key) else ImageBitmapCache.put(appContext, key, decoded)
         bitmap = decoded
     }
     if (bitmap != null) {

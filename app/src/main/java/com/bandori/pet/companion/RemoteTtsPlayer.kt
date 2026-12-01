@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 import okio.ByteString
 
 class RemoteTtsPlayer(private val scope: CoroutineScope) {
-    private data class AudioChunk(val generation: Long, val pcm: ByteArray)
+    private data class AudioChunk(val generation: Long, val frame: ByteArray)
 
     private val chunks = Channel<AudioChunk>(Channel.BUFFERED)
     private val mutableMouth = MutableStateFlow(0f to 0f)
@@ -46,29 +46,32 @@ class RemoteTtsPlayer(private val scope: CoroutineScope) {
 
     @Synchronized
     fun accept(frame: ByteString) {
-        val bytes = frame.toByteArray()
         if (
-            bytes.size <= HEADER_BYTES ||
-            !bytes.copyOfRange(0, 4).contentEquals(MAGIC) ||
-            bytes[4].toInt() != 1 ||
-            bytes[5].toInt() != 1
+            frame.size <= HEADER_BYTES ||
+            !frame.rangeEquals(0, MAGIC, 0, MAGIC.size) ||
+            frame[4].toInt() != 1 ||
+            frame[5].toInt() != 1
         ) {
             return
         }
-        val streamId = bytes.copyOfRange(6, 22)
+        val bytes = frame.toByteArray()
         val sequence = ByteBuffer.wrap(bytes, 22, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xffffffffL
-        if (currentStreamId?.contentEquals(streamId) != true) {
-            currentStreamId = streamId
+        val streamId = currentStreamId
+        if (streamId == null || !frame.rangeEquals(6, streamId, 0, streamId.size)) {
+            currentStreamId = bytes.copyOfRange(6, 22)
             lastFrameSequence = -1L
         }
         if (sequence <= lastFrameSequence) return
         lastFrameSequence = sequence
-        chunks.trySend(AudioChunk(generation.get(), bytes.copyOfRange(HEADER_BYTES, bytes.size)))
+        chunks.trySend(AudioChunk(generation.get(), bytes))
     }
 
     @Synchronized
     fun stop() {
         generation.incrementAndGet()
+        while (chunks.tryReceive().isSuccess) {
+            // Drop queued audio from the stopped stream before accepting the next one.
+        }
         runCatching { track?.pause() }
         runCatching { track?.flush() }
         runCatching { track?.release() }
@@ -79,18 +82,22 @@ class RemoteTtsPlayer(private val scope: CoroutineScope) {
     }
 
     private fun play(chunk: AudioChunk) {
-        if (chunk.generation != generation.get()) return
-        val audioTrack = track ?: createTrack().also {
-            track = it
-            it.play()
+        val audioTrack: AudioTrack
+        val frameBytes: Int
+        synchronized(this) {
+            if (chunk.generation != generation.get()) return
+            audioTrack = track ?: createTrack().also {
+                track = it
+                it.play()
+            }
+            frameBytes = ((sampleRate * channels * 2) / 50).coerceAtLeast(channels * 2)
         }
-        val frameBytes = ((sampleRate * channels * 2) / 50).coerceAtLeast(channels * 2)
-        var offset = 0
-        while (offset < chunk.pcm.size && chunk.generation == generation.get()) {
-            val length = minOf(frameBytes, chunk.pcm.size - offset)
-            mutableMouth.value = pcmRms(chunk.pcm, offset, length) to 0f
+        var offset = HEADER_BYTES
+        while (offset < chunk.frame.size && chunk.generation == generation.get()) {
+            val length = minOf(frameBytes, chunk.frame.size - offset)
+            mutableMouth.value = pcmRms(chunk.frame, offset, length) to 0f
             val written = runCatching {
-                audioTrack.write(chunk.pcm, offset, length, AudioTrack.WRITE_BLOCKING)
+                audioTrack.write(chunk.frame, offset, length, AudioTrack.WRITE_BLOCKING)
             }.getOrDefault(-1)
             if (written <= 0) break
             offset += written
@@ -99,13 +106,14 @@ class RemoteTtsPlayer(private val scope: CoroutineScope) {
     }
 
     private fun pcmRms(pcm: ByteArray, offset: Int, length: Int): Float {
-        val shorts = ByteBuffer.wrap(pcm, offset, length).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         var sum = 0.0
-        var count = 0
-        while (shorts.hasRemaining()) {
-            val value = shorts.get().toDouble() / Short.MAX_VALUE
+        val count = length / 2
+        var index = offset
+        repeat(count) {
+            val sample = (pcm[index].toInt() and 0xff) or (pcm[index + 1].toInt() shl 8)
+            val value = sample.toDouble() / Short.MAX_VALUE
             sum += value * value
-            count += 1
+            index += 2
         }
         val rms = if (count > 0) kotlin.math.sqrt(sum / count).toFloat() else 0f
         return (rms * 4f).coerceIn(0f, 0.85f)

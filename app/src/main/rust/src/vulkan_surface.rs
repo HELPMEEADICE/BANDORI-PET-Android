@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use neocari::assets::DecodedTexture;
 use neocari::moc3::Moc3DrawableMesh;
 
 use crate::ffi::NativeWindow;
+use crate::texture::UploadTexture;
 use crate::vulkan::{Model, Painter};
 
 pub struct VulkanSurface {
@@ -96,10 +96,12 @@ impl VulkanSurface {
 
     pub fn load_model(
         &mut self,
-        textures: Vec<DecodedTexture>,
+        textures: impl ExactSizeIterator<Item = Result<UploadTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<(), String> {
-        self.model = Some(self.painter.load_model(textures, meshes)?);
+        let model = self.painter.load_model(textures, meshes)?;
+        self.check_device()?;
+        self.model = Some(model);
         Ok(())
     }
 

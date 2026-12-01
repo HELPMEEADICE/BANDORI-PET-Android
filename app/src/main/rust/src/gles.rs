@@ -3,11 +3,10 @@
 use std::os::raw::c_void;
 use std::ptr;
 
-use neocari::assets::DecodedTexture;
-use neocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
-use neocari::render::common::{DrawableInfo, draw_order_indices};
-
+use crate::draw_order::DrawOrder;
+use crate::texture::UploadTexture;
 use crate::{ffi, overlays};
+use neocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
 
 const VERTEX: &str = r#"
 attribute vec2 aPosition;
@@ -50,26 +49,22 @@ void main() {
 }
 "#;
 
-#[derive(Default)]
-struct MeshBuffers {
-    vertex: u32,
-    index: u32,
-    count: i32,
-}
-
-impl Drop for MeshBuffers {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::glDeleteBuffers(1, &self.vertex);
-            ffi::glDeleteBuffers(1, &self.index);
-        }
-    }
+struct MeshRange {
+    uv_offset: usize,
+    index_offset: usize,
+    index_count: i32,
+    vertex_count: usize,
+    position_offset: usize,
+    needed: bool,
 }
 
 pub struct ModelRenderer {
     program: u32,
     textures: Vec<u32>,
-    buffers: Vec<MeshBuffers>,
+    ranges: Vec<MeshRange>,
+    position_buffer: u32,
+    uv_buffer: u32,
+    index_buffer: u32,
     position: i32,
     uv: i32,
     transform: i32,
@@ -82,18 +77,25 @@ pub struct ModelRenderer {
     white: u32,
     mask_size: (i32, i32),
     max_texture_size: i32,
-    vertices: Vec<f32>,
+    positions: Vec<[f32; 2]>,
+    order: DrawOrder,
 }
 
 impl ModelRenderer {
-    pub fn new(textures: Vec<DecodedTexture>, meshes: &[Moc3DrawableMesh]) -> Result<Self, String> {
+    pub fn new(
+        textures: impl ExactSizeIterator<Item = Result<UploadTexture, String>>,
+        meshes: &[Moc3DrawableMesh],
+    ) -> Result<Self, String> {
         let program = overlays::link_program(VERTEX, FRAGMENT, "Neocari")?;
         let uniform =
             |name: &std::ffi::CStr| unsafe { ffi::glGetUniformLocation(program, name.as_ptr()) };
         let mut renderer = Self {
             program,
-            textures: Vec::new(),
-            buffers: Vec::new(),
+            textures: Vec::with_capacity(textures.len()),
+            ranges: Vec::with_capacity(meshes.len()),
+            position_buffer: 0,
+            uv_buffer: 0,
+            index_buffer: 0,
             position: unsafe { ffi::glGetAttribLocation(program, c"aPosition".as_ptr()) },
             uv: unsafe { ffi::glGetAttribLocation(program, c"aUv".as_ptr()) },
             transform: uniform(c"uTransform"),
@@ -106,7 +108,8 @@ impl ModelRenderer {
             white: 0,
             mask_size: (0, 0),
             max_texture_size: 0,
-            vertices: Vec::new(),
+            positions: Vec::new(),
+            order: DrawOrder::default(),
         };
         if [
             renderer.position,
@@ -130,6 +133,7 @@ impl ModelRenderer {
             ffi::glActiveTexture(ffi::GL_TEXTURE0);
         }
         for texture in textures {
+            let texture = texture?;
             if texture.width() > renderer.max_texture_size as u32
                 || texture.height() > renderer.max_texture_size as u32
             {
@@ -140,17 +144,38 @@ impl ModelRenderer {
                 ffi::glGenTextures(1, &mut id);
             }
             renderer.textures.push(id);
-            upload_texture(
-                id,
-                texture.width() as i32,
-                texture.height() as i32,
-                texture.rgba().as_ptr().cast(),
-            );
+            let width = texture.width() as i32;
+            let height = texture.height() as i32;
+            texture.write_strips(|y, rows, pixels| {
+                if y == 0 && rows as i32 == height {
+                    upload_texture(id, width, height, pixels.as_ptr().cast());
+                } else {
+                    if y == 0 {
+                        upload_texture(id, width, height, ptr::null());
+                    }
+                    unsafe {
+                        ffi::glTexSubImage2D(
+                            ffi::GL_TEXTURE_2D,
+                            0,
+                            0,
+                            y as i32,
+                            width,
+                            rows as i32,
+                            ffi::GL_RGBA,
+                            ffi::GL_UNSIGNED_BYTE,
+                            pixels.as_ptr().cast(),
+                        );
+                    }
+                }
+                check_error("上传 Neocari 贴图")
+            })?;
         }
         unsafe {
             ffi::glGenTextures(1, &mut renderer.white);
         }
         upload_texture(renderer.white, 1, 1, [255_u8; 4].as_ptr().cast());
+        let mut uvs = Vec::<[f32; 2]>::new();
+        let mut indices = Vec::<u16>::new();
         for mesh in meshes {
             if mesh.texture_index() < 0 || mesh.texture_index() as usize >= renderer.textures.len()
             {
@@ -166,22 +191,35 @@ impl ModelRenderer {
             {
                 return Err("模型网格包含越界顶点索引".into());
             }
-            let mut buffers = MeshBuffers {
-                count: mesh.indices().len() as i32,
-                ..Default::default()
-            };
-            unsafe {
-                ffi::glGenBuffers(1, &mut buffers.vertex);
-                ffi::glGenBuffers(1, &mut buffers.index);
-                ffi::glBindBuffer(ffi::GL_ELEMENT_ARRAY_BUFFER, buffers.index);
-                ffi::glBufferData(
-                    ffi::GL_ELEMENT_ARRAY_BUFFER,
-                    std::mem::size_of_val(mesh.indices()) as isize,
-                    mesh.indices().as_ptr().cast(),
-                    ffi::GL_STATIC_DRAW,
-                );
-            }
-            renderer.buffers.push(buffers);
+            renderer.ranges.push(MeshRange {
+                uv_offset: size_of_val(uvs.as_slice()),
+                index_offset: size_of_val(indices.as_slice()),
+                index_count: mesh.indices().len() as i32,
+                vertex_count: mesh.vertices().len(),
+                position_offset: 0,
+                needed: false,
+            });
+            uvs.extend(mesh.vertices().iter().map(|vertex| vertex.uv()));
+            indices.extend_from_slice(mesh.indices());
+        }
+        unsafe {
+            ffi::glGenBuffers(1, &mut renderer.position_buffer);
+            ffi::glGenBuffers(1, &mut renderer.uv_buffer);
+            ffi::glGenBuffers(1, &mut renderer.index_buffer);
+            ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, renderer.uv_buffer);
+            ffi::glBufferData(
+                ffi::GL_ARRAY_BUFFER,
+                size_of_val(uvs.as_slice()) as isize,
+                uvs.as_ptr().cast(),
+                ffi::GL_STATIC_DRAW,
+            );
+            ffi::glBindBuffer(ffi::GL_ELEMENT_ARRAY_BUFFER, renderer.index_buffer);
+            ffi::glBufferData(
+                ffi::GL_ELEMENT_ARRAY_BUFFER,
+                size_of_val(indices.as_slice()) as isize,
+                indices.as_ptr().cast(),
+                ffi::GL_STATIC_DRAW,
+            );
         }
         check_error("上传 Neocari 模型")?;
         Ok(renderer)
@@ -227,35 +265,47 @@ impl ModelRenderer {
     }
 
     fn draw_mesh(&self, index: usize, mesh: &Moc3DrawableMesh, mask_mode: i32) {
-        let buffer = &self.buffers[index];
-        let [r, g, b] = mesh.multiply_color();
-        let [sr, sg, sb] = mesh.screen_color();
+        let range = &self.ranges[index];
+        if range.index_count == 0 {
+            return;
+        }
         unsafe {
             ffi::glUniform1i(self.mode, mask_mode);
-            ffi::glUniform1f(self.opacity, mesh.opacity());
-            ffi::glUniform3f(self.multiply, r, g, b);
-            ffi::glUniform3f(self.screen, sr, sg, sb);
+            if mask_mode != 3 {
+                let [r, g, b] = mesh.multiply_color();
+                let [sr, sg, sb] = mesh.screen_color();
+                ffi::glUniform1f(self.opacity, mesh.opacity());
+                ffi::glUniform3f(self.multiply, r, g, b);
+                ffi::glUniform3f(self.screen, sr, sg, sb);
+            }
             ffi::glActiveTexture(ffi::GL_TEXTURE0);
             ffi::glBindTexture(
                 ffi::GL_TEXTURE_2D,
                 self.textures[mesh.texture_index() as usize],
             );
-            ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, buffer.vertex);
-            ffi::glBindBuffer(ffi::GL_ELEMENT_ARRAY_BUFFER, buffer.index);
-            ffi::glVertexAttribPointer(self.position as u32, 2, ffi::GL_FLOAT, 0, 16, ptr::null());
+            ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.position_buffer);
+            ffi::glVertexAttribPointer(
+                self.position as u32,
+                2,
+                ffi::GL_FLOAT,
+                0,
+                0,
+                range.position_offset as *const c_void,
+            );
+            ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.uv_buffer);
             ffi::glVertexAttribPointer(
                 self.uv as u32,
                 2,
                 ffi::GL_FLOAT,
                 0,
-                16,
-                8_usize as *const c_void,
+                0,
+                range.uv_offset as *const c_void,
             );
             ffi::glDrawElements(
                 ffi::GL_TRIANGLES,
-                buffer.count,
+                range.index_count,
                 ffi::GL_UNSIGNED_SHORT,
-                ptr::null(),
+                range.index_offset as *const c_void,
             );
         }
     }
@@ -267,25 +317,45 @@ impl ModelRenderer {
         width: i32,
         height: i32,
     ) -> Result<(), String> {
-        self.ensure_mask(width, height)?;
-        // Upload animated vertices once; mask and color passes share the buffers.
-        for (mesh, buffer) in meshes.iter().zip(&self.buffers) {
-            self.vertices.clear();
-            for vertex in mesh.vertices() {
-                self.vertices.extend_from_slice(&vertex.position());
-                self.vertices.extend_from_slice(&vertex.uv());
+        if meshes.len() != self.ranges.len() {
+            return Err("动画更新改变了 OpenGL ES 模型网格的拓扑".into());
+        }
+        self.order.update(meshes);
+        let mut needs_mask = false;
+        for &index in &self.order.visible {
+            self.ranges[index].needed = true;
+            for &mask in meshes[index].masks() {
+                needs_mask = true;
+                if let Some(range) = self.ranges.get_mut(mask as usize) {
+                    range.needed = true;
+                }
             }
-            unsafe {
-                ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, buffer.vertex);
-                ffi::glBufferData(
-                    ffi::GL_ARRAY_BUFFER,
-                    (self.vertices.len() * 4) as isize,
-                    self.vertices.as_ptr().cast(),
-                    ffi::GL_DYNAMIC_DRAW,
-                );
+        }
+        if needs_mask {
+            self.ensure_mask(width, height)?;
+        }
+        // Both passes share a single upload of just the positions they reference.
+        self.positions.clear();
+        for (mesh, range) in meshes.iter().zip(&mut self.ranges) {
+            if range.needed {
+                if mesh.vertices().len() != range.vertex_count {
+                    return Err("动画更新改变了 OpenGL ES 模型网格的拓扑".into());
+                }
+                range.needed = false;
+                range.position_offset = size_of_val(self.positions.as_slice());
+                self.positions
+                    .extend(mesh.vertices().iter().map(|vertex| vertex.position()));
             }
         }
         unsafe {
+            ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.position_buffer);
+            ffi::glBufferData(
+                ffi::GL_ARRAY_BUFFER,
+                size_of_val(self.positions.as_slice()) as isize,
+                self.positions.as_ptr().cast(),
+                ffi::GL_DYNAMIC_DRAW,
+            );
+            ffi::glBindBuffer(ffi::GL_ELEMENT_ARRAY_BUFFER, self.index_buffer);
             ffi::glDisable(ffi::GL_DEPTH_TEST);
             ffi::glDisable(ffi::GL_CULL_FACE);
             ffi::glDisable(ffi::GL_STENCIL_TEST);
@@ -303,13 +373,9 @@ impl ModelRenderer {
             ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
             ffi::glBindTexture(ffi::GL_TEXTURE_2D, self.white);
         }
-        let infos: Vec<_> = meshes.iter().map(DrawableInfo::from_mesh).collect();
-        let mut last_masks = Vec::new();
-        for index in draw_order_indices(&infos) {
+        let mut last_masks = &[][..];
+        for &index in &self.order.visible {
             let mesh = &meshes[index];
-            if !infos[index].is_visible() {
-                continue;
-            }
             if !mesh.masks().is_empty() && mesh.masks() != last_masks {
                 unsafe {
                     // Never bind the texture currently attached for rendering.
@@ -332,8 +398,7 @@ impl ModelRenderer {
                     ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, 0);
                     ffi::glViewport(0, 0, width, height);
                 }
-                last_masks.clear();
-                last_masks.extend_from_slice(mesh.masks());
+                last_masks = mesh.masks();
             }
             unsafe {
                 ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
@@ -426,6 +491,8 @@ impl Drop for ModelRenderer {
     fn drop(&mut self) {
         unsafe {
             ffi::glDeleteProgram(self.program);
+            let buffers = [self.position_buffer, self.uv_buffer, self.index_buffer];
+            ffi::glDeleteBuffers(buffers.len() as i32, buffers.as_ptr());
             ffi::glDeleteTextures(self.textures.len() as i32, self.textures.as_ptr());
             ffi::glDeleteTextures(1, &self.mask);
             ffi::glDeleteTextures(1, &self.white);
@@ -437,6 +504,7 @@ impl Drop for ModelRenderer {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+    use neocari::assets::DecodedTexture;
     use neocari::moc3::Moc3DrawableVertex;
     static EGL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -565,6 +633,32 @@ pub(crate) mod tests {
         )
     }
 
+    // Three solid bands cross two 128-row upload boundaries. The last strip is short.
+    pub(crate) fn striped_texture() -> UploadTexture {
+        let mut pixels = Vec::new();
+        for (rows, color) in [
+            (128, [255, 0, 0, 255]),
+            (128, [0, 255, 0, 255]),
+            (64, [0, 0, 255, 255]),
+        ] {
+            for _ in 0..rows {
+                pixels.extend_from_slice(&color);
+            }
+        }
+        let mut data = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut data, 1, 320);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        UploadTexture::png("strips.png".into(), std::io::Cursor::new(data)).unwrap()
+    }
+
     fn clear(blue: f32) {
         unsafe {
             ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, 0);
@@ -613,7 +707,7 @@ pub(crate) mod tests {
         ] {
             let meshes = [quad(0, flags, 1.0, 0.0, vec![])];
             let mut renderer = ModelRenderer::new(
-                vec![DecodedTexture::new(1, 1, vec![255, 0, 0, 128])],
+                std::iter::once(Ok(DecodedTexture::new(1, 1, vec![255, 0, 0, 128]).into())),
                 &meshes,
             )
             .unwrap();
@@ -622,6 +716,7 @@ pub(crate) mod tests {
                 .draw(&meshes, [1.0, 1.0, 0.0, 0.0], 64, 64)
                 .unwrap();
             near(pixel(32, 32), expected);
+            assert_eq!(renderer.mask, 0);
         }
         for inverted in [false, true] {
             let meshes = [
@@ -629,10 +724,12 @@ pub(crate) mod tests {
                 quad(1, if inverted { 8 } else { 0 }, 1.0, 1.0, vec![0]),
             ];
             let mut renderer = ModelRenderer::new(
-                vec![
+                [
                     DecodedTexture::new(2, 1, vec![255, 255, 255, 0, 255, 255, 255, 255]),
                     DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
-                ],
+                ]
+                .into_iter()
+                .map(|texture| Ok(texture.into())),
                 &meshes,
             )
             .unwrap();
@@ -655,10 +752,12 @@ pub(crate) mod tests {
         }
         let meshes = [quad(0, 0, 1.0, 10.0, vec![]), quad(1, 0, 1.0, 0.0, vec![])];
         let mut renderer = ModelRenderer::new(
-            vec![
+            [
                 DecodedTexture::new(1, 1, vec![255, 0, 0, 255]),
                 DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
-            ],
+            ]
+            .into_iter()
+            .map(|texture| Ok(texture.into())),
             &meshes,
         )
         .unwrap();
@@ -667,6 +766,32 @@ pub(crate) mod tests {
             .draw(&meshes, [1.0, 1.0, 0.0, 0.0], 64, 64)
             .unwrap();
         near(pixel(32, 32), [255, 0, 0, 255]);
+        // Changing order or hiding a mesh between frames updates the same GPU model.
+        for (red_opacity, green_order, expected) in [
+            (1.0, 20.0, [0, 255, 0, 255]),
+            (0.0, 0.0, [0, 255, 0, 255]),
+            (1.0, 0.0, [255, 0, 0, 255]),
+        ] {
+            let meshes = [
+                quad(0, 0, red_opacity, 10.0, vec![]),
+                quad(1, 0, 1.0, green_order, vec![]),
+            ];
+            clear(0.0);
+            renderer
+                .draw(&meshes, [1.0, 1.0, 0.0, 0.0], 64, 64)
+                .unwrap();
+            near(pixel(32, 32), expected);
+        }
+        let meshes = [quad(0, 0, 1.0, 0.0, vec![])];
+        let mut renderer =
+            ModelRenderer::new(std::iter::once(Ok(striped_texture())), &meshes).unwrap();
+        clear(0.0);
+        renderer
+            .draw(&meshes, [1.0, 1.0, 0.0, 0.0], 64, 64)
+            .unwrap();
+        near(pixel(32, 8), [255, 0, 0, 255]);
+        near(pixel(32, 32), [0, 255, 0, 255]);
+        near(pixel(32, 60), [0, 0, 255, 255]);
     }
 
     #[test]
@@ -716,10 +841,20 @@ pub(crate) mod tests {
         let mut archive = PetModel::load(&virtual_path, files).unwrap();
         let mut disk = PetModel::load(path.to_str().unwrap(), HashMap::new()).unwrap();
         assert_eq!(archive.meshes(), disk.meshes());
-        assert_eq!(archive.take_textures(), disk.take_textures());
-        // Reload for GPU upload; CPU pixels are transferred once.
+        {
+            let (archive_textures, _) = archive.prepare_upload();
+            let (disk_textures, _) = disk.prepare_upload();
+            assert_eq!(archive_textures.len(), disk_textures.len());
+            for (a, b) in archive_textures.zip(disk_textures) {
+                assert_eq!(
+                    a.unwrap().into_decoded().unwrap(),
+                    b.unwrap().into_decoded().unwrap()
+                );
+            }
+        }
         let mut disk = PetModel::load(path.to_str().unwrap(), HashMap::new()).unwrap();
-        let mut renderer = ModelRenderer::new(disk.take_textures(), disk.meshes()).unwrap();
+        let (textures, meshes) = disk.prepare_upload();
+        let mut renderer = ModelRenderer::new(textures, meshes).unwrap();
         for frame in 0..90 {
             if frame == 15 {
                 archive.action(&format!("[{action}]")).unwrap();

@@ -5,9 +5,12 @@ mod framing;
 mod interaction;
 mod model;
 mod resources;
+mod texture;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod draw_order;
 #[cfg(any(target_os = "android", test))]
 mod ffi;
 #[cfg(any(target_os = "android", test))]

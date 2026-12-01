@@ -14,10 +14,13 @@ import com.bandori.pet.data.ModelChoice
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 data class Live2DTransform(
@@ -36,9 +39,9 @@ class Live2DRenderView @JvmOverloads constructor(
     private var renderSurface: Surface? = null
     private var selectedModel: ModelChoice? = null
     private var loadedModel: ModelChoice? = null
-    private var loading = false
+    private var loadJob: Job? = null
+    private var lifecycleActive = true
     private var renderingActive = true
-    private var loadGeneration = 0
     private var interactionLocked = true
     private var fpsLimit = 60
     private var vsyncEnabled = true
@@ -81,11 +84,11 @@ class Live2DRenderView @JvmOverloads constructor(
 
     fun setModel(model: ModelChoice?) {
         if (selectedModel == model) {
-            if (model != null && handle == 0L && !loading) loadSelectedModel()
+            if (model != null && handle == 0L) loadSelectedModel()
             return
         }
         selectedModel = model
-        loadGeneration += 1
+        loadJob?.cancel()
         loadSelectedModel()
     }
 
@@ -133,13 +136,19 @@ class Live2DRenderView @JvmOverloads constructor(
     }
 
     fun setRenderingActive(active: Boolean) {
+        lifecycleActive = active
+        updateRenderingActive()
+    }
+
+    private fun updateRenderingActive() {
+        val active = lifecycleActive && windowVisibility == View.VISIBLE
         if (renderingActive == active) return
         renderingActive = active
         if (active) {
             if (handle != 0L) NativeLive2D.setPaused(handle, false)
             if (handle == 0L || loadedModel != selectedModel) loadSelectedModel()
         } else {
-            loadGeneration += 1
+            loadJob?.cancel()
             if (handle != 0L) NativeLive2D.setPaused(handle, true)
         }
     }
@@ -191,7 +200,7 @@ class Live2DRenderView @JvmOverloads constructor(
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        setRenderingActive(visibility == View.VISIBLE)
+        updateRenderingActive()
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
@@ -212,6 +221,7 @@ class Live2DRenderView @JvmOverloads constructor(
     }
 
     private fun destroyRenderer() {
+        loadJob?.cancel()
         if (handle != 0L) {
             NativeLive2D.destroy(handle)
             handle = 0L
@@ -234,49 +244,49 @@ class Live2DRenderView @JvmOverloads constructor(
         if (!renderingActive) return
         val model = selectedModel ?: return
         val surface = renderSurface ?: return
-        if (!surface.isValid || loading) return
+        if (!surface.isValid || loadJob?.isActive == true) return
 
-        loading = true
-        val generation = loadGeneration
         statusChanged?.invoke(I18n.t("status_preparing"))
-        scope.launch {
-            val result = runCatching { AssetSync.prepareModel(context.applicationContext, model.modelAssetPath) }
-            if (selectedModel == model && generation == loadGeneration && renderSurface == surface && surface.isValid) {
-                result.onSuccess { prepared ->
-                    if (handle == 0L) {
-                        loadedModel = null
-                        handle = NativeLive2D.create(
-                            surface,
-                            width.coerceAtLeast(1),
-                            height.coerceAtLeast(1),
-                            fpsLimit,
-                            vsyncEnabled,
-                            renderResolution.scale,
-                        )
-                        NativeLive2D.setFpsDisplayEnabled(handle, fpsDisplayEnabled)
-                        applyTransform()
-                    }
-                    val accepted = handle != 0L && NativeLive2D.loadModel(
-                        handle,
-                        prepared.modelPath,
-                        prepared.resourcePaths.toTypedArray(),
-                        prepared.resourceBytes.toTypedArray(),
-                    )
-                    if (accepted) loadedModel = model
-                    val nativeError = if (handle != 0L) NativeLive2D.lastError(handle) else I18n.t("status_core_failed")
-                    statusChanged?.invoke(
-                        when {
-                            nativeError.isNotBlank() -> nativeError
-                            accepted -> null
-                            else -> I18n.t("status_model_load_failed")
-                        },
-                    )
-                    if (accepted) dispatchPendingAction()
-                }
-                    .onFailure { statusChanged?.invoke(it.message ?: I18n.t("status_resource_failed")) }
+        loadJob = scope.launch {
+            val prepared = try {
+                AssetSync.prepareModel(context.applicationContext, model.modelAssetPath)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                ensureActive()
+                statusChanged?.invoke(error.message ?: I18n.t("status_resource_failed"))
+                return@launch
             }
-            loading = false
-            if (selectedModel != model || generation != loadGeneration) loadSelectedModel()
+            if (renderSurface !== surface || !surface.isValid) return@launch
+            if (handle == 0L) {
+                loadedModel = null
+                handle = NativeLive2D.create(
+                    surface,
+                    width.coerceAtLeast(1),
+                    height.coerceAtLeast(1),
+                    fpsLimit,
+                    vsyncEnabled,
+                    renderResolution.scale,
+                )
+                NativeLive2D.setFpsDisplayEnabled(handle, fpsDisplayEnabled)
+                applyTransform()
+            }
+            val accepted = handle != 0L && NativeLive2D.loadModel(
+                handle,
+                prepared.modelPath,
+                prepared.resourcePaths,
+                prepared.resourceBytes,
+            )
+            if (accepted) loadedModel = model
+            val nativeError = if (handle != 0L) NativeLive2D.lastError(handle) else I18n.t("status_core_failed")
+            statusChanged?.invoke(
+                when {
+                    nativeError.isNotBlank() -> nativeError
+                    accepted -> null
+                    else -> I18n.t("status_model_load_failed")
+                },
+            )
+            if (accepted) dispatchPendingAction()
         }
     }
 

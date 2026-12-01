@@ -1,5 +1,6 @@
 package com.bandori.pet.live2d
 
+import android.graphics.PixelFormat
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -13,6 +14,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.ByteBufferImageBuilder
+import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
@@ -75,23 +78,18 @@ internal class CameraGazeTracking(
 
                 val firstFrame = landmarker == null
                 val detector = landmarker ?: createLandmarker().also { landmarker = it }
-                val bitmap = image.toBitmap()
-                try {
-                    BitmapImageBuilder(bitmap).build().use { frame ->
-                        val result = detector.detectForVideo(frame, timestampMillis)
-                        if (firstFrame) Log.d("CameraGazeTracking", "Processed first front camera frame")
-                        val landmarks = result.faceLandmarks().firstOrNull()
-                        val matrix = result.facialTransformationMatrixes().orElse(emptyList()).firstOrNull()
-                        val head = matrix?.let { HeadAngles.fromFaceMatrix(it) }
-                        val eyes = landmarks?.let { GazeDirection.fromLandmarks(it, bitmap.width.toFloat() / bitmap.height) }
-                        if (Log.isLoggable("CameraGazeTracking", Log.VERBOSE) && timestampMillis >= nextDiagnosticMillis) {
-                            nextDiagnosticMillis = timestampMillis + 500
-                            Log.v("CameraGazeTracking", "Face landmarks=${landmarks?.size ?: 0}, head=$head, eyes=$eyes")
-                        }
-                        if (head != null || eyes != null) CameraFacePose(head, eyes) else null
+                image.toTrackingFrame().use { frame ->
+                    val result = detector.detectForVideo(frame, timestampMillis)
+                    if (firstFrame) Log.d("CameraGazeTracking", "Processed first front camera frame")
+                    val landmarks = result.faceLandmarks().firstOrNull()
+                    val matrix = result.facialTransformationMatrixes().orElse(emptyList()).firstOrNull()
+                    val head = matrix?.let { HeadAngles.fromFaceMatrix(it) }
+                    val eyes = landmarks?.let { GazeDirection.fromLandmarks(it, frame.width.toFloat() / frame.height) }
+                    if (Log.isLoggable("CameraGazeTracking", Log.VERBOSE) && timestampMillis >= nextDiagnosticMillis) {
+                        nextDiagnosticMillis = timestampMillis + 500
+                        Log.v("CameraGazeTracking", "Face landmarks=${landmarks?.size ?: 0}, head=$head, eyes=$eyes")
                     }
-                } finally {
-                    bitmap.recycle()
+                    if (head != null || eyes != null) CameraFacePose(head, eyes) else null
                 }
             }
         }.getOrElse {
@@ -108,6 +106,20 @@ internal class CameraGazeTracking(
                 onPose(pose)
             }
         }
+    }
+
+    private fun ImageProxy.toTrackingFrame(): MPImage {
+        val plane = planes.firstOrNull()
+        val rowBytes = width * 4
+        val byteCount = rowBytes * height
+        if (format == PixelFormat.RGBA_8888 && plane != null && plane.pixelStride == 4 && plane.rowStride == rowBytes) {
+            val buffer = plane.buffer
+            if (buffer.isDirect && buffer.position() == 0 && buffer.capacity() == byteCount && buffer.limit() == byteCount) {
+                // Detection is synchronous and image.use keeps the camera plane alive.
+                return ByteBufferImageBuilder(buffer, width, height, MPImage.IMAGE_FORMAT_RGBA).build()
+            }
+        }
+        return BitmapImageBuilder(toBitmap()).build()
     }
 
     private fun createLandmarker(): FaceLandmarker = FaceLandmarker.createFromOptions(

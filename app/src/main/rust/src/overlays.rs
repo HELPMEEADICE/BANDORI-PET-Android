@@ -140,6 +140,7 @@ pub struct BackgroundRenderer {
     width: i32,
     height: i32,
     enabled: bool,
+    geometry_size: Option<[i32; 4]>,
 }
 
 impl BackgroundRenderer {
@@ -235,7 +236,7 @@ impl BackgroundRenderer {
         }
         self.ensure_program()?;
 
-        let vertices = background_vertices(surface_width, surface_height, self.width, self.height);
+        let geometry_size = [surface_width, surface_height, self.width, self.height];
         unsafe {
             ffi::glDisable(ffi::GL_DEPTH_TEST);
             ffi::glDisable(ffi::GL_CULL_FACE);
@@ -245,12 +246,17 @@ impl BackgroundRenderer {
             ffi::glBindTexture(ffi::GL_TEXTURE_2D, self.texture);
             ffi::glUniform1i(self.sampler_uniform, 0);
             ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.buffer);
-            ffi::glBufferData(
-                ffi::GL_ARRAY_BUFFER,
-                std::mem::size_of_val(&vertices) as ffi::GLsizeiptr,
-                vertices.as_ptr().cast(),
-                ffi::GL_DYNAMIC_DRAW,
-            );
+            if self.geometry_size != Some(geometry_size) {
+                let vertices =
+                    background_vertices(surface_width, surface_height, self.width, self.height);
+                ffi::glBufferData(
+                    ffi::GL_ARRAY_BUFFER,
+                    std::mem::size_of_val(&vertices) as ffi::GLsizeiptr,
+                    vertices.as_ptr().cast(),
+                    ffi::GL_STATIC_DRAW,
+                );
+                self.geometry_size = Some(geometry_size);
+            }
             ffi::glEnableVertexAttribArray(self.position_attribute as ffi::GLuint);
             ffi::glEnableVertexAttribArray(self.texcoord_attribute as ffi::GLuint);
             ffi::glVertexAttribPointer(
@@ -302,6 +308,8 @@ pub struct FpsRenderer {
     position_attribute: ffi::GLint,
     color_uniform: ffi::GLint,
     offset_uniform: ffi::GLint,
+    geometry_key: Option<[i32; 3]>,
+    vertex_count: i32,
 }
 
 impl FpsRenderer {
@@ -345,11 +353,7 @@ impl FpsRenderer {
 
         let width = surface_width.max(1);
         let height = surface_height.max(1);
-        let vertices = fps_vertices(fps, width, height);
-        if vertices.is_empty() {
-            return Ok(());
-        }
-
+        let key = [fps, width, height];
         unsafe {
             ffi::glDisable(ffi::GL_DEPTH_TEST);
             ffi::glDisable(ffi::GL_CULL_FACE);
@@ -357,12 +361,17 @@ impl FpsRenderer {
             ffi::glBlendFunc(ffi::GL_SRC_ALPHA, ffi::GL_ONE_MINUS_SRC_ALPHA);
             ffi::glUseProgram(self.program);
             ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.buffer);
-            ffi::glBufferData(
-                ffi::GL_ARRAY_BUFFER,
-                (vertices.len() * std::mem::size_of::<f32>()) as ffi::GLsizeiptr,
-                vertices.as_ptr().cast(),
-                ffi::GL_DYNAMIC_DRAW,
-            );
+            if self.geometry_key != Some(key) {
+                let vertices = fps_vertices(fps, width, height);
+                ffi::glBufferData(
+                    ffi::GL_ARRAY_BUFFER,
+                    size_of_val(vertices.as_slice()) as ffi::GLsizeiptr,
+                    vertices.as_ptr().cast(),
+                    ffi::GL_DYNAMIC_DRAW,
+                );
+                self.vertex_count = (vertices.len() / 2) as i32;
+                self.geometry_key = Some(key);
+            }
             ffi::glEnableVertexAttribArray(self.position_attribute as ffi::GLuint);
             ffi::glVertexAttribPointer(
                 self.position_attribute as ffi::GLuint,
@@ -378,10 +387,10 @@ impl FpsRenderer {
                 -3.0 / height as f32,
             );
             ffi::glUniform4f(self.color_uniform, 0.0, 0.0, 0.0, 0.8);
-            ffi::glDrawArrays(ffi::GL_TRIANGLES, 0, (vertices.len() / 2) as i32);
+            ffi::glDrawArrays(ffi::GL_TRIANGLES, 0, self.vertex_count);
             ffi::glUniform2f(self.offset_uniform, 0.0, 0.0);
             ffi::glUniform4f(self.color_uniform, 1.0, 1.0, 1.0, 0.95);
-            ffi::glDrawArrays(ffi::GL_TRIANGLES, 0, (vertices.len() / 2) as i32);
+            ffi::glDrawArrays(ffi::GL_TRIANGLES, 0, self.vertex_count);
             ffi::glDisableVertexAttribArray(self.position_attribute as ffi::GLuint);
             ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, 0);
         }

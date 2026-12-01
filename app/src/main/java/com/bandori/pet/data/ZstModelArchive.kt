@@ -3,7 +3,6 @@ package com.bandori.pet.data
 import android.content.Context
 import com.bandori.pet.I18n
 import com.github.luben.zstd.ZstdInputStream
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
@@ -11,6 +10,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
 object ZstModelArchive {
@@ -24,9 +24,9 @@ object ZstModelArchive {
 
     fun assetExists(context: Context, logicalPath: String): Boolean = resolve(context, logicalPath) != null
 
-    fun readLogicalPath(context: Context, logicalPath: String): ByteArray? {
-        val resolved = resolve(context, logicalPath) ?: return null
-        return readEntries(context, resolved.archiveAssetPath, setOf(resolved.innerPath))[resolved.virtualPath]
+    fun readLogicalPath(context: Context, logicalPath: String, checkActive: () -> Unit = {}): ByteArray? {
+        val resolved = resolve(context, logicalPath, checkActive) ?: return null
+        return readEntries(context, resolved.archiveAssetPath, mutableSetOf(resolved.innerPath), checkActive)[resolved.virtualPath]
     }
 
     fun listCharacters(context: Context): List<String> = runCatching {
@@ -114,52 +114,30 @@ object ZstModelArchive {
         return deleted
     }
 
-    fun listCostumes(context: Context, characterId: String): List<String> {
-        val archiveAssetPath = archiveAssetPath(characterId)
-        return runCatching {
-            index(context, archiveAssetPath)
-                .mapNotNull { entry -> entry.substringBefore('/', missingDelimiterValue = "").takeIf { it.isNotBlank() && it != entry } }
-                .distinct()
-                .sorted()
-        }.getOrDefault(emptyList())
-    }
+    fun modelManifests(context: Context, characterId: String): Map<String, List<String>> = runCatching {
+        index(context, archiveAssetPath(characterId)).asSequence()
+            .filter { it.endsWith("/model.json") || it.endsWith(".model.json") || it.endsWith(".model3.json") }
+            .filter { '/' in it }
+            .sorted()
+            .groupBy({ it.substringBeforeLast('/') }, { it.substringAfterLast('/') })
+    }.getOrDefault(emptyMap())
 
-    fun listFiles(context: Context, logicalDir: String): List<String> {
-        val location = logicalLocation(logicalDir) ?: return emptyList()
-        val prefix = location.innerPath.trimEnd('/').let { if (it.isEmpty()) "" else "$it/" }
-        return runCatching {
-            index(context, location.archiveAssetPath)
-                .mapNotNull { entry ->
-                    if (!entry.startsWith(prefix)) return@mapNotNull null
-                    val rest = entry.removePrefix(prefix)
-                    rest.takeIf { it.isNotBlank() && !it.contains('/') }
-                }
-                .sorted()
-        }.getOrDefault(emptyList())
-    }
-
-    fun resolve(context: Context, logicalPath: String): ResolvedEntry? {
+    private fun resolve(context: Context, logicalPath: String, checkActive: () -> Unit = {}): ResolvedEntry? {
         val location = logicalLocation(logicalPath) ?: return null
-        return runCatching {
-            if (index(context, location.archiveAssetPath).contains(location.innerPath)) {
-                ResolvedEntry(
-                    archiveAssetPath = location.archiveAssetPath,
-                    innerPath = location.innerPath,
-                    virtualPath = virtualPath(location.characterId, location.innerPath),
-                )
-            } else {
-                null
-            }
-        }.getOrNull()
+        val files = readAvailableIndex(context, location.archiveAssetPath, checkActive) ?: return null
+        if (location.innerPath !in files) return null
+        return ResolvedEntry(location.archiveAssetPath, location.innerPath, virtualPath(location.characterId, location.innerPath))
     }
 
-    fun readModelPrefix(context: Context, modelAssetPath: String): PreparedArchive? {
-        val resolved = resolve(context, modelAssetPath) ?: return null
-        val modelDir = resolved.innerPath.substringBeforeLast('/', missingDelimiterValue = "")
+    fun readModelPrefix(context: Context, modelAssetPath: String, checkActive: () -> Unit): PreparedArchive? {
+        val location = logicalLocation(modelAssetPath) ?: return null
+        val files = readAvailableIndex(context, location.archiveAssetPath, checkActive) ?: return null
+        if (location.innerPath !in files) return null
+        val modelDir = location.innerPath.substringBeforeLast('/', missingDelimiterValue = "")
         val prefix = if (modelDir.isEmpty()) "" else "$modelDir/"
-        val wanted = index(context, resolved.archiveAssetPath).filter { it.startsWith(prefix) }.toSet()
-        val resources = readEntries(context, resolved.archiveAssetPath, wanted)
-        return PreparedArchive(modelPath = resolved.virtualPath, resources = resources)
+        val wanted = files.filterTo(mutableSetOf()) { it.startsWith(prefix) }
+        val resources = readEntries(context, location.archiveAssetPath, wanted, checkActive)
+        return PreparedArchive(modelPath = virtualPath(location.characterId, location.innerPath), resources = resources)
     }
 
     private fun logicalLocation(logicalPath: String): LogicalLocation? {
@@ -178,18 +156,30 @@ object ZstModelArchive {
 
     private fun virtualPath(characterId: String, innerPath: String): String = "$VIRTUAL_ROOT${archiveAssetPath(characterId).removeSuffix(".zst")}/$innerPath"
 
-    private fun index(context: Context, archiveAssetPath: String): Set<String> = synchronized(indexCache) {
-        indexCache.getOrPut(archiveAssetPath) { readIndex(context, archiveAssetPath) }
+    private fun index(context: Context, archiveAssetPath: String, checkActive: () -> Unit = {}): Set<String> = synchronized(indexCache) {
+        checkActive()
+        indexCache.getOrPut(archiveAssetPath) { readIndex(context, archiveAssetPath, checkActive) }
     }
 
-    private fun readIndex(context: Context, archiveAssetPath: String): Set<String> {
+    private fun readAvailableIndex(context: Context, archiveAssetPath: String, checkActive: () -> Unit): Set<String>? = try {
+        index(context, archiveAssetPath, checkActive)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun readIndex(context: Context, archiveAssetPath: String, checkActive: () -> Unit): Set<String> {
         val scannedFiles = linkedSetOf<String>()
         openArchive(context, archiveAssetPath).use { input ->
+            val header = ByteArray(512)
+            val discard = ByteArray(ARCHIVE_CHUNK_SIZE)
             while (true) {
-                val entry = nextTarEntry(input) ?: break
+                checkActive()
+                val entry = nextTarEntry(input, header) ?: break
                 if (entry.name == INDEX_MEMBER) {
-                    val data = input.readExactly(entry.size)
-                    skipPadding(input, entry.size)
+                    val data = input.readAssetBytes(entry.size, checkActive)
+                    skipBytes(input, padding(entry.size), discard, checkActive)
                     val indexedFiles = runCatching {
                         val files = JSONObject(data.toString(Charsets.UTF_8)).getJSONArray("files")
                         buildSet {
@@ -201,31 +191,42 @@ object ZstModelArchive {
                     }
                 } else {
                     if (entry.isFile) scannedFiles.add(entry.name)
-                    skipEntry(input, entry.size)
+                    skipBytes(input, entry.size + padding(entry.size), discard, checkActive)
                 }
             }
         }
         return scannedFiles
     }
 
-    private fun readEntries(context: Context, archiveAssetPath: String, innerPaths: Set<String>): Map<String, ByteArray> {
-        if (innerPaths.isEmpty()) return emptyMap()
-        val location = archiveAssetPath.removePrefix(LOGICAL_MODELS_ROOT).removeSuffix(".zst")
-        val wanted = innerPaths.mapTo(mutableSetOf()) { normalize(it) }
-        val result = linkedMapOf<String, ByteArray>()
+    private fun readEntries(
+        context: Context,
+        archiveAssetPath: String,
+        wanted: MutableSet<String>,
+        checkActive: () -> Unit,
+    ): Map<String, ByteArray> = openArchive(context, archiveAssetPath).use {
+        readTarEntries(it, archiveAssetPath, wanted, checkActive)
+    }
 
-        openArchive(context, archiveAssetPath).use { input ->
-            while (wanted.isNotEmpty()) {
-                val entry = nextTarEntry(input) ?: break
-                val normalizedName = normalize(entry.name)
-                if (normalizedName in wanted && entry.isFile) {
-                    result["$VIRTUAL_ROOT$LOGICAL_MODELS_ROOT$location/$normalizedName"] = input.readExactly(entry.size)
-                    wanted.remove(normalizedName)
-                    skipPadding(input, entry.size)
-                } else {
-                    skipEntry(input, entry.size)
-                }
+    internal fun readTarEntries(
+        input: InputStream,
+        archiveAssetPath: String,
+        wanted: MutableSet<String>,
+        checkActive: () -> Unit,
+    ): Map<String, ByteArray> {
+        val root = VIRTUAL_ROOT + archiveAssetPath.removeSuffix(".zst") + "/"
+        val result = linkedMapOf<String, ByteArray>()
+        val header = ByteArray(512)
+        val discard = ByteArray(ARCHIVE_CHUNK_SIZE)
+        while (wanted.isNotEmpty()) {
+            checkActive()
+            val entry = nextTarEntry(input, header) ?: break
+            val bytesToSkip = if (entry.isFile && wanted.remove(entry.name)) {
+                result[root + entry.name] = input.readAssetBytes(entry.size, checkActive)
+                padding(entry.size)
+            } else {
+                entry.size + padding(entry.size)
             }
+            skipBytes(input, bytesToSkip, discard, checkActive)
         }
         return result
     }
@@ -246,8 +247,7 @@ object ZstModelArchive {
         return "https://modelscope.cn/datasets/HELPMEEADICE/BanG-Dream-Live2D/resolve/master/models/$encodedName.zst"
     }
 
-    private fun nextTarEntry(input: InputStream): TarEntry? {
-        val header = ByteArray(512)
+    private fun nextTarEntry(input: InputStream, header: ByteArray): TarEntry? {
         val read = input.readFully(header, allowEof = true)
         if (read == 0 || header.all { it == 0.toByte() }) return null
         if (read != header.size) throw EOFException("Truncated tar header")
@@ -258,20 +258,6 @@ object ZstModelArchive {
         val size = parseOctal(header, 124, 12)
         val type = header[156].toInt().toChar()
         return TarEntry(normalize(fullName), size, type == '0' || type == '\u0000')
-    }
-
-    private fun InputStream.readExactly(size: Long): ByteArray {
-        if (size > Int.MAX_VALUE) throw IllegalArgumentException("Tar entry too large: $size")
-        val output = ByteArrayOutputStream(size.toInt())
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        var remaining = size
-        while (remaining > 0) {
-            val read = read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-            if (read < 0) throw EOFException("Truncated tar entry")
-            output.write(buffer, 0, read)
-            remaining -= read.toLong()
-        }
-        return output.toByteArray()
     }
 
     private fun InputStream.readFully(buffer: ByteArray, allowEof: Boolean = false): Int {
@@ -287,34 +273,21 @@ object ZstModelArchive {
         return offset
     }
 
-    private fun skipEntry(input: InputStream, size: Long) {
-        skipFully(input, size)
-        skipPadding(input, size)
-    }
+    private fun padding(size: Long): Long = (512 - (size % 512)) % 512
 
-    private fun skipPadding(input: InputStream, size: Long) {
-        val padding = (512 - (size % 512)) % 512
-        if (padding > 0) skipFully(input, padding)
-    }
-
-    private fun skipFully(input: InputStream, byteCount: Long) {
+    private fun skipBytes(input: InputStream, byteCount: Long, buffer: ByteArray, checkActive: () -> Unit) {
         var remaining = byteCount
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (remaining > 0) {
-            val skipped = input.skip(remaining)
-            if (skipped > 0) {
-                remaining -= skipped
-            } else {
-                val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                if (read < 0) throw EOFException("Unexpected end of stream")
-                remaining -= read.toLong()
-            }
+            checkActive()
+            val read = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (read < 0) throw EOFException("Unexpected end of stream")
+            remaining -= read.toLong()
         }
     }
 
     private fun parseString(bytes: ByteArray, offset: Int, length: Int): String {
         val end = (offset until offset + length).firstOrNull { bytes[it] == 0.toByte() } ?: (offset + length)
-        return bytes.copyOfRange(offset, end).toString(Charsets.UTF_8).trim()
+        return String(bytes, offset, end - offset, Charsets.UTF_8).trim()
     }
 
     private fun parseOctal(bytes: ByteArray, offset: Int, length: Int): Long {
@@ -335,7 +308,7 @@ object ZstModelArchive {
         val resources: Map<String, ByteArray>,
     )
 
-    data class ResolvedEntry(
+    private data class ResolvedEntry(
         val archiveAssetPath: String,
         val innerPath: String,
         val virtualPath: String,
@@ -358,4 +331,20 @@ object ZstModelArchive {
         val size: Long,
         val isFile: Boolean,
     )
+}
+
+private const val ARCHIVE_CHUNK_SIZE = 128 * 1024
+
+internal fun InputStream.readAssetBytes(size: Long, checkActive: () -> Unit): ByteArray {
+    require(size in 0..Int.MAX_VALUE.toLong()) { "Invalid asset size: $size" }
+    checkActive()
+    val bytes = ByteArray(size.toInt())
+    var offset = 0
+    while (offset < bytes.size) {
+        checkActive()
+        val read = read(bytes, offset, minOf(ARCHIVE_CHUNK_SIZE, bytes.size - offset))
+        if (read < 0) throw EOFException("Truncated asset")
+        offset += read
+    }
+    return bytes
 }

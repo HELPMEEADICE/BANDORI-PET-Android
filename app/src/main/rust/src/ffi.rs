@@ -205,6 +205,17 @@ unsafe extern "C" {
     pub fn glDeleteTextures(count: GLsizei, textures: *const GLuint);
     pub fn glBindTexture(target: GLenum, texture: GLuint);
     pub fn glTexParameteri(target: GLenum, parameter: GLenum, value: GLint);
+    pub fn glTexSubImage2D(
+        target: GLenum,
+        level: GLint,
+        x_offset: GLint,
+        y_offset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        ty: GLenum,
+        pixels: *const c_void,
+    );
     pub fn glTexImage2D(
         target: GLenum,
         level: GLint,

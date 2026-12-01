@@ -46,10 +46,10 @@ class Live2DWallpaperService : WallpaperService() {
         private var handle = 0L
         private var surfaceReady = false
         private var visible = false
-        private var loading = false
+        private var loadJob: Job? = null
+        private var backgroundJob: Job? = null
         private var width = 1
         private var height = 1
-        private var loadGeneration = 0
         private var surfaceHolderRef: SurfaceHolder? = null
         private var settingsPreferences: SharedPreferences? = null
         private var restartJob: Job? = null
@@ -80,8 +80,19 @@ class Live2DWallpaperService : WallpaperService() {
 
                     KEY_SELECTED_CHARACTER_ID,
                     KEY_SELECTED_MODEL_ASSET_PATH,
-                    KEY_WALLPAPER_BACKGROUND_URI,
                     -> scheduleRendererRestart()
+
+                    KEY_WALLPAPER_BACKGROUND_URI -> {
+                        if (handle == 0L) {
+                            scheduleRendererRestart()
+                        } else {
+                            backgroundJob?.cancel()
+                            backgroundJob = scope.launch {
+                                val uri = loadWallpaperBackgroundUri(applicationContext)
+                                NativeLive2D.setBackground(handle, NativeLive2D.loadBackground(applicationContext, uri))
+                            }
+                        }
+                    }
 
                     KEY_WALLPAPER_ENABLED -> {
                         if (isWallpaperEnabled(applicationContext)) ensureRenderer() else stopRenderer()
@@ -151,63 +162,54 @@ class Live2DWallpaperService : WallpaperService() {
         }
 
         private fun ensureRenderer() {
-            if (!visible || !surfaceReady || loading) return
+            if (!visible || !surfaceReady || handle != 0L || loadJob?.isActive == true) return
             if (!isWallpaperEnabled(applicationContext)) {
                 stopRenderer()
                 return
             }
             if (surfaceHolderRef?.surface?.isValid != true) return
-            val generation = ++loadGeneration
-            loading = true
-            scope.launch {
-                try {
-                    val model = loadStep("Failed to load wallpaper model") {
-                        withContext(Dispatchers.IO) { loadPersistedModelChoice(applicationContext) }
-                    } ?: return@launch
-                    val prepared = loadStep("Failed to prepare wallpaper model") {
-                        AssetSync.prepareModel(applicationContext, model.modelAssetPath)
-                    } ?: return@launch
-                    val wallpaperBackgroundUri = withContext(Dispatchers.IO) {
-                        loadWallpaperBackgroundUri(applicationContext)
-                    }
-                    val background = NativeLive2D.loadBackground(applicationContext, wallpaperBackgroundUri)
-                    val activeSurface = surfaceHolderRef?.surface
-                    if (
-                        generation != loadGeneration ||
-                        !visible ||
-                        !surfaceReady ||
-                        activeSurface?.isValid != true
-                    ) {
-                        return@launch
-                    }
+            loadJob = scope.launch {
+                val model = loadStep("Failed to load wallpaper model") {
+                    withContext(Dispatchers.IO) { loadPersistedModelChoice(applicationContext) }
+                } ?: return@launch
+                val wallpaperBackgroundUri = withContext(Dispatchers.IO) {
+                    loadWallpaperBackgroundUri(applicationContext)
+                }
+                val background = NativeLive2D.loadBackground(applicationContext, wallpaperBackgroundUri)
+                val prepared = loadStep("Failed to prepare wallpaper model") {
+                    AssetSync.prepareModel(applicationContext, model.modelAssetPath)
+                } ?: return@launch
+                val activeSurface = surfaceHolderRef?.surface
+                if (
+                    !visible ||
+                    !surfaceReady ||
+                    activeSurface?.isValid != true
+                ) {
+                    return@launch
+                }
 
-                    val settings = RenderSettings.load(applicationContext)
-                    if (handle == 0L) {
-                        handle = NativeLive2D.create(
-                            activeSurface,
-                            width,
-                            height,
-                            settings.fpsLimit,
-                            settings.vsyncEnabled,
-                            settings.renderResolution.scale,
-                        )
-                        NativeLive2D.setBackground(handle, background)
-                        applyWallpaperTransform()
-                    } else {
-                        NativeLive2D.setRenderOptions(handle, settings.fpsLimit, settings.vsyncEnabled)
-                        NativeLive2D.setBackground(handle, background)
-                    }
-                    if (handle != 0L) {
-                        NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
-                        NativeLive2D.loadModel(
-                            handle,
-                            prepared.modelPath,
-                            prepared.resourcePaths.toTypedArray(),
-                            prepared.resourceBytes.toTypedArray(),
-                        )
-                    }
-                } finally {
-                    if (generation == loadGeneration) loading = false
+                val settings = RenderSettings.load(applicationContext)
+                handle = NativeLive2D.create(
+                    activeSurface,
+                    width,
+                    height,
+                    settings.fpsLimit,
+                    settings.vsyncEnabled,
+                    settings.renderResolution.scale,
+                )
+                if (handle == 0L) return@launch
+                NativeLive2D.setBackground(handle, background)
+                applyWallpaperTransform()
+                NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
+                val accepted = NativeLive2D.loadModel(
+                    handle,
+                    prepared.modelPath,
+                    prepared.resourcePaths,
+                    prepared.resourceBytes,
+                )
+                if (!accepted) {
+                    Log.e(TAG, NativeLive2D.lastError(handle))
+                    destroyHandle()
                 }
             }
         }
@@ -237,8 +239,8 @@ class Live2DWallpaperService : WallpaperService() {
         }
 
         private fun stopRenderer() {
-            loadGeneration++
-            loading = false
+            loadJob?.cancel()
+            backgroundJob?.cancel()
             destroyHandle()
         }
 
