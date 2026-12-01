@@ -24,14 +24,13 @@ for version in ("base","head"):
         model3 = next(pathlib.Path(p["manifest_path"]).parent for p in metadata["packages"] if p["name"]=="neocari") / "assets/models/Hiyori/Hiyori.model3.json"
     else:
         shutil.copy(here/"base/app/src/main/rust/Cargo.lock",cargo.with_name("Cargo.lock"))
+        revision = next(p["source"].rsplit("#",1)[1] for p in metadata["packages"] if p["name"]=="neocari")
+        subprocess.run(["cargo","update","--manifest-path",cargo,"--package","neocari","--precise",revision],check=True)
     gp = cargo.parent / "src/gles.rs"
     source = gp.read_text().rstrip()
     assert source.endswith("}") and "[0x3057, 64, 0x3056, 64," in source
     source = source.replace("[0x3057, 64, 0x3056, 64,", "[0x3057, 256, 0x3056, 256,")
     expr = "{ let (textures, meshes) = pet.prepare_upload(); ModelRenderer::new(textures, meshes).unwrap() }" if version == "head" else "ModelRenderer::new(pet.take_textures(), pet.meshes()).unwrap()"
-    source = source.replace("            let mut id = 0;", """            let s = std::fs::read_to_string("/proc/self/status").unwrap();
-            println!("ATLAS before-upload {} {} {:?}",texture.width(),texture.height(),s.lines().filter(|l| l.starts_with("VmRSS:")||l.starts_with("VmHWM:")).collect::<Vec<_>>());
-            let mut id = 0;""",1) if "if texture.width() > renderer.max_texture_size" in source else source
     gp.write_text(source[:-1] + probe.replace("UPLOAD_MODEL", expr) + "\n}\n")
     vp = cargo.parent / "src/vulkan.rs"
     source = vp.read_text().rstrip()
