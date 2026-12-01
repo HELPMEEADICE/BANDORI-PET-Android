@@ -3,13 +3,13 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
-use neocari::assets::DecodedTexture;
 use neocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
 use crate::draw_order::DrawOrder;
 use crate::overlays::{background_vertices, fps_vertices};
+use crate::texture::UploadTexture;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -116,7 +116,7 @@ impl Painter {
             TextureFormat::Rgba8Unorm,
             TextureUsages::COPY_DST,
         );
-        write_image(&queue, &white, [1, 1], &[255; 4]);
+        write_image(&queue, &white, 0, [1, 1], &[255; 4]);
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Live2D pipeline layout"),
             bind_group_layouts: &[Some(&texture_layout), Some(&texture_layout)],
@@ -231,32 +231,31 @@ impl Painter {
             return Err("背景像素数量与尺寸不匹配".into());
         }
         // Android's ARGB ints are BGRA bytes on our little-endian targets.
-        let image = self.upload(size, TextureFormat::Bgra8Unorm, cast_slice(pixels))?;
+        let image = self.texture_for_upload(size, TextureFormat::Bgra8Unorm)?;
+        write_image(&self.queue, &image, 0, size, cast_slice(pixels));
         self.background = Some(([width, height], image));
         Ok(())
     }
 
-    fn upload(&self, size: [u32; 2], format: TextureFormat, rgba: &[u8]) -> Result<Image, String> {
+    fn texture_for_upload(&self, size: [u32; 2], format: TextureFormat) -> Result<Image, String> {
         let [width, height] = size;
         let limit = self.device.limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > limit || height > limit {
             return Err(format!("Vulkan 贴图尺寸 {width}×{height} 超出设备限制"));
         }
-        let image = create_image(
+        Ok(create_image(
             &self.device,
             &self.texture_layout,
             &self.sampler,
             size,
             format,
             TextureUsages::COPY_DST,
-        );
-        write_image(&self.queue, &image, size, rgba);
-        Ok(image)
+        ))
     }
 
     pub fn load_model(
         &self,
-        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
+        textures: impl ExactSizeIterator<Item = Result<UploadTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<Model, String> {
         let mut uvs = Vec::<[f32; 2]>::new();
@@ -300,13 +299,26 @@ impl Painter {
         let textures = textures
             .map(|texture| {
                 let texture = texture?;
-                let image = self.upload(
-                    [texture.width(), texture.height()],
-                    TextureFormat::Rgba8Unorm,
-                    texture.rgba(),
-                )?;
-                // Start the DMA before the loader decodes the next atlas.
-                self.queue.submit([]);
+                let width = texture.width();
+                let height = texture.height();
+                let image = self.texture_for_upload([width, height], TextureFormat::Rgba8Unorm)?;
+                let mut staged_bytes = 0;
+                let upload = texture.write_strips(|y, rows, rgba| {
+                    write_image(&self.queue, &image, y, [width, rows], rgba);
+                    staged_bytes += rgba.len();
+                    // Start transferring large atlases while the next rows decode.
+                    if staged_bytes >= 2 * 1024 * 1024 {
+                        self.queue.submit([]);
+                        staged_bytes = 0;
+                    }
+                    Ok(())
+                });
+                // Flush partial uploads too, so a decoder error leaves no pending
+                // staging buffers waiting for an unrelated frame submission.
+                if staged_bytes != 0 {
+                    self.queue.submit([]);
+                }
+                upload?;
                 Ok(image)
             })
             .collect::<Result<_, String>>()?;
@@ -671,9 +683,11 @@ fn create_image(
     Image { view, binding }
 }
 
-fn write_image(queue: &Queue, image: &Image, size: [u32; 2], pixels: &[u8]) {
+fn write_image(queue: &Queue, image: &Image, y: u32, size: [u32; 2], pixels: &[u8]) {
+    let mut target = image.view.texture().as_image_copy();
+    target.origin.y = y;
     queue.write_texture(
-        image.view.texture().as_image_copy(),
+        target,
         pixels,
         TexelCopyBufferLayout {
             offset: 0,
@@ -707,7 +721,8 @@ fn begin_pass<'a>(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::gles::tests::{near, quad};
+    use crate::gles::tests::{near, quad, striped_texture};
+    use neocari::assets::DecodedTexture;
 
     fn render_pixels(
         painter: &mut Painter,
@@ -800,7 +815,7 @@ mod tests {
             let meshes = [quad(0, flags, 1.0, 0.0, vec![])];
             let texture = DecodedTexture::new(1, 1, vec![255, 0, 0, 128]);
             let mut model = painter
-                .load_model(std::iter::once(Ok(texture)), &meshes)
+                .load_model(std::iter::once(Ok(texture.into())), &meshes)
                 .unwrap();
             let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
             near(pixel(&rgba, 64, 32, 32), expected);
@@ -819,7 +834,7 @@ mod tests {
                     DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
                 ]
                 .into_iter()
-                .map(Ok),
+                .map(|texture| Ok(texture.into())),
                 &meshes,
             )
             .unwrap();
@@ -847,12 +862,20 @@ mod tests {
                     DecodedTexture::new(1, 1, vec![255, 0, 0, 255]),
                 ]
                 .into_iter()
-                .map(Ok),
+                .map(|texture| Ok(texture.into())),
                 &meshes,
             )
             .unwrap();
         let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
         near(pixel(&rgba, 64, 32, 32), [192, 0, 0, 192]);
+        let meshes = [quad(0, 0, 1.0, 0.0, vec![])];
+        let mut model = painter
+            .load_model(std::iter::once(Ok(striped_texture())), &meshes)
+            .unwrap();
+        let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
+        near(pixel(&rgba, 64, 32, 55), [255, 0, 0, 255]);
+        near(pixel(&rgba, 64, 32, 31), [0, 255, 0, 255]);
+        near(pixel(&rgba, 64, 32, 3), [0, 0, 255, 255]);
         painter
             .set_background(&[0xffff0000, 0xff0000ff], 1, 2)
             .unwrap();

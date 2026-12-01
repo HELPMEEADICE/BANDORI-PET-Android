@@ -6,7 +6,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use neocari::assets::DecodedTexture;
 use neocari::moc3::Moc3DrawableMesh;
 
 use crate::ffi;
@@ -14,6 +13,7 @@ use crate::framing;
 use crate::gles::ModelRenderer;
 use crate::model::{FaceTracking, PetModel};
 use crate::overlays::{BackgroundRenderer, FpsRenderer};
+use crate::texture::UploadTexture;
 use crate::vulkan_surface::VulkanSurface;
 
 const GAZE_FOLLOW_EASING_PER_SECOND: f32 = 8.0;
@@ -562,7 +562,7 @@ impl Backend {
 
     fn load_model(
         &mut self,
-        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
+        textures: impl ExactSizeIterator<Item = Result<UploadTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<(), String> {
         match self {

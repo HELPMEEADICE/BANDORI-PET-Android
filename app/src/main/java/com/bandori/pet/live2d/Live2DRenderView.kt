@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 data class Live2DTransform(
@@ -252,6 +253,7 @@ class Live2DRenderView @JvmOverloads constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
+                ensureActive()
                 statusChanged?.invoke(error.message ?: I18n.t("status_resource_failed"))
                 return@launch
             }

@@ -4,8 +4,8 @@ use std::os::raw::c_void;
 use std::ptr;
 
 use crate::draw_order::DrawOrder;
+use crate::texture::UploadTexture;
 use crate::{ffi, overlays};
-use neocari::assets::DecodedTexture;
 use neocari::moc3::{Moc3DrawableBlendMode, Moc3DrawableMesh};
 
 const VERTEX: &str = r#"
@@ -83,7 +83,7 @@ pub struct ModelRenderer {
 
 impl ModelRenderer {
     pub fn new(
-        textures: impl ExactSizeIterator<Item = Result<DecodedTexture, String>>,
+        textures: impl ExactSizeIterator<Item = Result<UploadTexture, String>>,
         meshes: &[Moc3DrawableMesh],
     ) -> Result<Self, String> {
         let program = overlays::link_program(VERTEX, FRAGMENT, "Neocari")?;
@@ -144,12 +144,31 @@ impl ModelRenderer {
                 ffi::glGenTextures(1, &mut id);
             }
             renderer.textures.push(id);
-            upload_texture(
-                id,
-                texture.width() as i32,
-                texture.height() as i32,
-                texture.rgba().as_ptr().cast(),
-            );
+            let width = texture.width() as i32;
+            let height = texture.height() as i32;
+            texture.write_strips(|y, rows, pixels| {
+                if y == 0 && rows as i32 == height {
+                    upload_texture(id, width, height, pixels.as_ptr().cast());
+                } else {
+                    if y == 0 {
+                        upload_texture(id, width, height, ptr::null());
+                    }
+                    unsafe {
+                        ffi::glTexSubImage2D(
+                            ffi::GL_TEXTURE_2D,
+                            0,
+                            0,
+                            y as i32,
+                            width,
+                            rows as i32,
+                            ffi::GL_RGBA,
+                            ffi::GL_UNSIGNED_BYTE,
+                            pixels.as_ptr().cast(),
+                        );
+                    }
+                }
+                check_error("上传 Neocari 贴图")
+            })?;
         }
         unsafe {
             ffi::glGenTextures(1, &mut renderer.white);
@@ -485,6 +504,7 @@ impl Drop for ModelRenderer {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
+    use neocari::assets::DecodedTexture;
     use neocari::moc3::Moc3DrawableVertex;
     static EGL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -613,6 +633,32 @@ pub(crate) mod tests {
         )
     }
 
+    // Three solid bands cross two 128-row upload boundaries. The last strip is short.
+    pub(crate) fn striped_texture() -> UploadTexture {
+        let mut pixels = Vec::new();
+        for (rows, color) in [
+            (128, [255, 0, 0, 255]),
+            (128, [0, 255, 0, 255]),
+            (64, [0, 0, 255, 255]),
+        ] {
+            for _ in 0..rows {
+                pixels.extend_from_slice(&color);
+            }
+        }
+        let mut data = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut data, 1, 320);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        UploadTexture::png("strips.png".into(), std::io::Cursor::new(data)).unwrap()
+    }
+
     fn clear(blue: f32) {
         unsafe {
             ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, 0);
@@ -661,7 +707,7 @@ pub(crate) mod tests {
         ] {
             let meshes = [quad(0, flags, 1.0, 0.0, vec![])];
             let mut renderer = ModelRenderer::new(
-                std::iter::once(Ok(DecodedTexture::new(1, 1, vec![255, 0, 0, 128]))),
+                std::iter::once(Ok(DecodedTexture::new(1, 1, vec![255, 0, 0, 128]).into())),
                 &meshes,
             )
             .unwrap();
@@ -683,7 +729,7 @@ pub(crate) mod tests {
                     DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
                 ]
                 .into_iter()
-                .map(Ok),
+                .map(|texture| Ok(texture.into())),
                 &meshes,
             )
             .unwrap();
@@ -711,7 +757,7 @@ pub(crate) mod tests {
                 DecodedTexture::new(1, 1, vec![0, 255, 0, 255]),
             ]
             .into_iter()
-            .map(Ok),
+            .map(|texture| Ok(texture.into())),
             &meshes,
         )
         .unwrap();
@@ -736,6 +782,16 @@ pub(crate) mod tests {
                 .unwrap();
             near(pixel(32, 32), expected);
         }
+        let meshes = [quad(0, 0, 1.0, 0.0, vec![])];
+        let mut renderer =
+            ModelRenderer::new(std::iter::once(Ok(striped_texture())), &meshes).unwrap();
+        clear(0.0);
+        renderer
+            .draw(&meshes, [1.0, 1.0, 0.0, 0.0], 64, 64)
+            .unwrap();
+        near(pixel(32, 8), [255, 0, 0, 255]);
+        near(pixel(32, 32), [0, 255, 0, 255]);
+        near(pixel(32, 60), [0, 0, 255, 255]);
     }
 
     #[test]
@@ -785,17 +841,20 @@ pub(crate) mod tests {
         let mut archive = PetModel::load(&virtual_path, files).unwrap();
         let mut disk = PetModel::load(path.to_str().unwrap(), HashMap::new()).unwrap();
         assert_eq!(archive.meshes(), disk.meshes());
-        let mut renderer = {
+        {
             let (archive_textures, _) = archive.prepare_upload();
-            let (disk_textures, meshes) = disk.prepare_upload();
+            let (disk_textures, _) = disk.prepare_upload();
             assert_eq!(archive_textures.len(), disk_textures.len());
-            let verified = disk_textures.zip(archive_textures).map(|(disk, archive)| {
-                let texture = disk?;
-                assert_eq!(texture, archive?);
-                Ok(texture)
-            });
-            ModelRenderer::new(verified, meshes).unwrap()
-        };
+            for (a, b) in archive_textures.zip(disk_textures) {
+                assert_eq!(
+                    a.unwrap().into_decoded().unwrap(),
+                    b.unwrap().into_decoded().unwrap()
+                );
+            }
+        }
+        let mut disk = PetModel::load(path.to_str().unwrap(), HashMap::new()).unwrap();
+        let (textures, meshes) = disk.prepare_upload();
+        let mut renderer = ModelRenderer::new(textures, meshes).unwrap();
         for frame in 0..90 {
             if frame == 15 {
                 archive.action(&format!("[{action}]")).unwrap();

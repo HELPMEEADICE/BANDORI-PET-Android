@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use neocari::assets::DecodedTexture;
 use neocari::expression::ExpressionManager;
 use neocari::json::{Expression3, Model3, Motion3, Physics3, Pose3};
 use neocari::moc2::{
@@ -15,6 +14,7 @@ use neocari::runtime::ModelRuntime;
 
 use crate::interaction::{self, Actions};
 use crate::resources::Resources;
+use crate::texture::UploadTexture;
 
 const MOC2_HEAD_IDS: [&str; 3] = ["PARAM_ANGLE_X", "PARAM_ANGLE_Y", "PARAM_ANGLE_Z"];
 const MOC2_EYE_IDS: [&str; 2] = ["PARAM_EYE_BALL_X", "PARAM_EYE_BALL_Y"];
@@ -140,7 +140,10 @@ impl Moc3Animation {
             self.players[index].1.restart();
             index
         } else {
-            let motion = Motion3::from_json_str(&resources.text(path)?).map_err(message)?;
+            let motion = match self.players.iter().find(|(file, _)| file == path) {
+                Some((_, player)) => player.motion().clone(),
+                None => Motion3::from_json_str(&resources.text(path)?).map_err(message)?,
+            };
             self.players
                 .push((path.to_owned(), MotionPlayer::with_looping(motion, looping)));
             self.players.len() - 1
@@ -430,23 +433,12 @@ impl PetModel {
     pub fn prepare_upload(
         &mut self,
     ) -> (
-        impl ExactSizeIterator<Item = Result<DecodedTexture, String>> + '_,
+        impl ExactSizeIterator<Item = Result<UploadTexture, String>> + '_,
         &[Moc3DrawableMesh],
     ) {
-        let resources = &mut self.resources;
-        let textures = std::mem::take(&mut self.texture_paths)
-            .into_iter()
-            .map(move |path| {
-                let bytes = resources.take(&path)?;
-                let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                    .map_err(|error| format!("解码 {path} 失败: {error}"))?
-                    .into_rgba8();
-                Ok(DecodedTexture::new(
-                    rgba.width(),
-                    rgba.height(),
-                    rgba.into_raw(),
-                ))
-            });
+        let textures = self
+            .resources
+            .textures(std::mem::take(&mut self.texture_paths));
         (textures, self.runtime.meshes())
     }
     pub fn bounds(&self) -> [f32; 4] {
@@ -506,6 +498,10 @@ impl PetModel {
             Runtime::Moc3(animation) => {
                 animation.start_motion(path, looping, &self.resources)?;
             }
+        }
+        if !self.texture_paths.contains(path) && !self.expressions.values().any(|file| file == path)
+        {
+            self.resources.discard(path);
         }
         Ok(true)
     }

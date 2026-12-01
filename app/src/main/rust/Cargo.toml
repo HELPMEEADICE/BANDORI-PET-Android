@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 jni = { version = "0.21.1", default-features = false }
 neocari = { git = "https://github.com/HELPMEEADICE/Neocari", default-features = false }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
+png = "0.18.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 bytemuck = { version = "1", features = ["derive"] }

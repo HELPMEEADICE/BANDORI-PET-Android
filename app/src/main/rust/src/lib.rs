@@ -5,6 +5,7 @@ mod framing;
 mod interaction;
 mod model;
 mod resources;
+mod texture;
 
 #[cfg(target_os = "android")]
 mod android;

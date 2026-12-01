@@ -52,6 +52,7 @@ dependencies = [
  "image",
  "jni",
  "neocari",
+ "png",
  "pollster",
  "raw-window-handle",
  "wgpu",
