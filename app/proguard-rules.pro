@@ -23,3 +23,6 @@
 -keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
     <fields>;
 }
+
+# Flogger finds the logging class from stack frames during MediaPipe initialization.
+-keep class com.google.common.flogger.** { *; }
