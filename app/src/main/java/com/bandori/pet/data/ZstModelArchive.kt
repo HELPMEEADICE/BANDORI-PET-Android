@@ -203,25 +203,30 @@ object ZstModelArchive {
         archiveAssetPath: String,
         wanted: MutableSet<String>,
         checkActive: () -> Unit,
+    ): Map<String, ByteArray> = openArchive(context, archiveAssetPath).use {
+        readTarEntries(it, archiveAssetPath, wanted, checkActive)
+    }
+
+    internal fun readTarEntries(
+        input: InputStream,
+        archiveAssetPath: String,
+        wanted: MutableSet<String>,
+        checkActive: () -> Unit,
     ): Map<String, ByteArray> {
-        if (wanted.isEmpty()) return emptyMap()
         val root = VIRTUAL_ROOT + archiveAssetPath.removeSuffix(".zst") + "/"
         val result = linkedMapOf<String, ByteArray>()
-
-        openArchive(context, archiveAssetPath).use { input ->
-            val header = ByteArray(512)
-            val discard = ByteArray(ARCHIVE_CHUNK_SIZE)
-            while (wanted.isNotEmpty()) {
-                checkActive()
-                val entry = nextTarEntry(input, header) ?: break
-                val bytesToSkip = if (entry.isFile && wanted.remove(entry.name)) {
-                    result[root + entry.name] = input.readAssetBytes(entry.size, checkActive)
-                    padding(entry.size)
-                } else {
-                    entry.size + padding(entry.size)
-                }
-                skipBytes(input, bytesToSkip, discard, checkActive)
+        val header = ByteArray(512)
+        val discard = ByteArray(ARCHIVE_CHUNK_SIZE)
+        while (wanted.isNotEmpty()) {
+            checkActive()
+            val entry = nextTarEntry(input, header) ?: break
+            val bytesToSkip = if (entry.isFile && wanted.remove(entry.name)) {
+                result[root + entry.name] = input.readAssetBytes(entry.size, checkActive)
+                padding(entry.size)
+            } else {
+                entry.size + padding(entry.size)
             }
+            skipBytes(input, bytesToSkip, discard, checkActive)
         }
         return result
     }

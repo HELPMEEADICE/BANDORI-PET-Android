@@ -172,13 +172,13 @@ class Live2DWallpaperService : WallpaperService() {
                 val model = loadStep("Failed to load wallpaper model") {
                     withContext(Dispatchers.IO) { loadPersistedModelChoice(applicationContext) }
                 } ?: return@launch
-                val prepared = loadStep("Failed to prepare wallpaper model") {
-                    AssetSync.prepareModel(applicationContext, model.modelAssetPath)
-                } ?: return@launch
                 val wallpaperBackgroundUri = withContext(Dispatchers.IO) {
                     loadWallpaperBackgroundUri(applicationContext)
                 }
                 val background = NativeLive2D.loadBackground(applicationContext, wallpaperBackgroundUri)
+                val prepared = loadStep("Failed to prepare wallpaper model") {
+                    AssetSync.prepareModel(applicationContext, model.modelAssetPath)
+                } ?: return@launch
                 val activeSurface = surfaceHolderRef?.surface
                 if (
                     !visible ||
@@ -197,16 +197,19 @@ class Live2DWallpaperService : WallpaperService() {
                     settings.vsyncEnabled,
                     settings.renderResolution.scale,
                 )
+                if (handle == 0L) return@launch
                 NativeLive2D.setBackground(handle, background)
                 applyWallpaperTransform()
-                if (handle != 0L) {
-                    NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
-                    NativeLive2D.loadModel(
-                        handle,
-                        prepared.modelPath,
-                        prepared.resourcePaths,
-                        prepared.resourceBytes,
-                    )
+                NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
+                val accepted = NativeLive2D.loadModel(
+                    handle,
+                    prepared.modelPath,
+                    prepared.resourcePaths,
+                    prepared.resourceBytes,
+                )
+                if (!accepted) {
+                    Log.e(TAG, NativeLive2D.lastError(handle))
+                    destroyHandle()
                 }
             }
         }
