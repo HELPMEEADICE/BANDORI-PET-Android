@@ -25,8 +25,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare Mesa
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libvulkan1 mesa-vulkan-drivers
+          packages=(libegl1-mesa-dev libgles2-mesa-dev libvulkan1 mesa-vulkan-drivers)
+          apt_opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+          if ! timeout 90s sudo apt-get "${apt_opts[@]}" install -y "${packages[@]}"; then
+            timeout 90s sudo apt-get "${apt_opts[@]}" update
+            timeout 90s sudo apt-get "${apt_opts[@]}" install -y "${packages[@]}"
+          fi
       - name: Compare rendered frames, peak RSS and frame times
         run: python3 scripts/ci_compare_fixture.py
 
