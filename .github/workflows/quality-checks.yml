@@ -50,3 +50,66 @@ jobs:
           distribution: temurin
           java-version: "27"
       - run: python3 scripts/ci_jni_resource_probe.py
+
+  android:
+    name: Android ARMv8 build and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head }}
+
+      - name: Set up JDK 27
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "27"
+          cache: gradle
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;37.0.0" "ndk;30.0.16248370"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+
+      - name: Set up Rust for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Update Neocari
+        run: cargo update --manifest-path app/src/main/rust/Cargo.toml --package neocari
+
+      - name: Check Android Rust code
+        run: cargo clippy --manifest-path app/src/main/rust/Cargo.toml --target aarch64-linux-android --locked -- -D warnings
+
+      - name: Prepare Zstd native library
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          curl --fail --location --retry 3 \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/github/luben/zstd-jni/1.5.6-9/zstd-jni-1.5.6-9.aar" \
+            --output "$RUNNER_TEMP/zstd.aar"
+          unzip -p "$RUNNER_TEMP/zstd.aar" jni/arm64-v8a/libzstd-jni-1.5.6-9.so \
+            > app/src/main/jniLibs/arm64-v8a/libzstd-jni-1.5.6-9.so
+
+      - name: Build APK and run Kotlin unit tests
+        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: neocari-android-arm64-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
