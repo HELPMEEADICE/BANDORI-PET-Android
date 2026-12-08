@@ -29,3 +29,20 @@ jobs:
           sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libvulkan1 mesa-vulkan-drivers
       - name: Compare rendered frames, peak RSS and frame times
         run: python3 scripts/ci_compare_fixture.py
+
+  jni:
+    name: Verify model resource streaming across JNI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head }}
+          path: head
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "27"
+      - run: python3 scripts/ci_jni_resource_probe.py

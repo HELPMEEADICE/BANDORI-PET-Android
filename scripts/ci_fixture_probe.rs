@@ -73,3 +73,25 @@
         let peak = status.lines().find(|s| s.starts_with("VmHWM:")).unwrap().split_whitespace().nth(1).unwrap();
         println!("METRICS {asset} {load_ms:.2} {:.3} {peak}", durations[durations.len()/2]);
     }
+    #[test]
+    fn compare_rgb_atlas_decode() {
+        use std::io::BufReader;
+
+        let path = std::env::var("PROBE_RGB_ATLAS").unwrap();
+        let start = std::time::Instant::now();
+        let file = std::fs::File::open(&path).unwrap();
+        let texture = UploadTexture::png(path, BufReader::new(file)).unwrap();
+        let mut bytes = 0;
+        let mut max_chunk = 0;
+        texture.write_strips(|_, _, rgba| {
+            bytes += rgba.len();
+            max_chunk = max_chunk.max(rgba.len());
+            std::hint::black_box(rgba);
+            Ok(())
+        }).unwrap();
+        assert_eq!(bytes, 16 * 1024 * 1024);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let peak = status.lines().find(|s| s.starts_with("VmHWM:")).unwrap().split_whitespace().nth(1).unwrap();
+        println!("ATLAS_METRICS {ms:.2} {max_chunk} {peak}");
+    }
