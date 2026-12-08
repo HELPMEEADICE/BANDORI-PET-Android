@@ -30,7 +30,7 @@ for version in ("base","head"):
     source = gp.read_text().rstrip()
     assert source.endswith("}") and "[0x3057, 64, 0x3056, 64," in source
     source = source.replace("[0x3057, 64, 0x3056, 64,", "[0x3057, 256, 0x3056, 256,")
-    expr = "{ let (textures, meshes) = pet.prepare_upload(); ModelRenderer::new(textures, meshes).unwrap() }" if version == "head" else "ModelRenderer::new(pet.take_textures(), pet.meshes()).unwrap()"
+    expr = "{ let (textures, meshes) = pet.prepare_upload(); ModelRenderer::new(textures, meshes).unwrap() }"
     gp.write_text(source[:-1] + probe.replace("UPLOAD_MODEL", expr) + "\n}\n")
     vp = cargo.parent / "src/vulkan.rs"
     source = vp.read_text().rstrip()

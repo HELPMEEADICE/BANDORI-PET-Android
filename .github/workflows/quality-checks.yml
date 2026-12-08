@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
         with:
-          ref: c5d7123eac212f733c94eb4229fcf680d02cba57
+          ref: ed3121861050e1eff87a62cf0b754ff9135d9917
           path: base
       - uses: actions/checkout@v7
         with:
