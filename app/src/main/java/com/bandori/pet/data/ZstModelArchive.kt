@@ -129,15 +129,22 @@ object ZstModelArchive {
         return ResolvedEntry(location.archiveAssetPath, location.innerPath, virtualPath(location.characterId, location.innerPath))
     }
 
-    fun readModelPrefix(context: Context, modelAssetPath: String, checkActive: () -> Unit): PreparedArchive? {
+    internal fun visitModelEntries(
+        context: Context,
+        modelAssetPath: String,
+        checkActive: () -> Unit,
+        visit: (String, InputStream, Long, ByteArray) -> Unit,
+    ): String? {
         val location = logicalLocation(modelAssetPath) ?: return null
         val files = readAvailableIndex(context, location.archiveAssetPath, checkActive) ?: return null
         if (location.innerPath !in files) return null
         val modelDir = location.innerPath.substringBeforeLast('/', missingDelimiterValue = "")
         val prefix = if (modelDir.isEmpty()) "" else "$modelDir/"
         val wanted = files.filterTo(mutableSetOf()) { it.startsWith(prefix) }
-        val resources = readEntries(context, location.archiveAssetPath, wanted, checkActive)
-        return PreparedArchive(modelPath = virtualPath(location.characterId, location.innerPath), resources = resources)
+        openArchive(context, location.archiveAssetPath).use {
+            visitTarEntries(it, location.archiveAssetPath, wanted, checkActive, visit)
+        }
+        return virtualPath(location.characterId, location.innerPath)
     }
 
     private fun logicalLocation(logicalPath: String): LogicalLocation? {
@@ -212,23 +219,34 @@ object ZstModelArchive {
         archiveAssetPath: String,
         wanted: MutableSet<String>,
         checkActive: () -> Unit,
-    ): Map<String, ByteArray> {
+    ): Map<String, ByteArray> = buildMap {
+        visitTarEntries(input, archiveAssetPath, wanted, checkActive) { path, source, size, _ ->
+            put(path, source.readAssetBytes(size, checkActive))
+        }
+    }
+
+    // The visitor consumes the entry before the scanner skips its tar padding.
+    private fun visitTarEntries(
+        input: InputStream,
+        archiveAssetPath: String,
+        wanted: MutableSet<String>,
+        checkActive: () -> Unit,
+        visit: (String, InputStream, Long, ByteArray) -> Unit,
+    ) {
         val root = VIRTUAL_ROOT + archiveAssetPath.removeSuffix(".zst") + "/"
-        val result = linkedMapOf<String, ByteArray>()
         val header = ByteArray(512)
-        val discard = ByteArray(ARCHIVE_CHUNK_SIZE)
+        val scratch = ByteArray(ARCHIVE_CHUNK_SIZE)
         while (wanted.isNotEmpty()) {
             checkActive()
             val entry = nextTarEntry(input, header) ?: break
             val bytesToSkip = if (entry.isFile && wanted.remove(entry.name)) {
-                result[root + entry.name] = input.readAssetBytes(entry.size, checkActive)
+                visit(root + entry.name, input, entry.size, scratch)
                 padding(entry.size)
             } else {
                 entry.size + padding(entry.size)
             }
-            skipBytes(input, bytesToSkip, discard, checkActive)
+            skipBytes(input, bytesToSkip, scratch, checkActive)
         }
-        return result
     }
 
     private fun openArchive(context: Context, archiveAssetPath: String): InputStream {
@@ -303,11 +321,6 @@ object ZstModelArchive {
 
     private fun normalize(path: String): String = path.replace('\\', '/').removePrefix("./")
 
-    data class PreparedArchive(
-        val modelPath: String,
-        val resources: Map<String, ByteArray>,
-    )
-
     private data class ResolvedEntry(
         val archiveAssetPath: String,
         val innerPath: String,
@@ -333,7 +346,7 @@ object ZstModelArchive {
     )
 }
 
-private const val ARCHIVE_CHUNK_SIZE = 128 * 1024
+internal const val ARCHIVE_CHUNK_SIZE = 128 * 1024
 
 internal fun InputStream.readAssetBytes(size: Long, checkActive: () -> Unit): ByteArray {
     require(size in 0..Int.MAX_VALUE.toLong()) { "Invalid asset size: $size" }

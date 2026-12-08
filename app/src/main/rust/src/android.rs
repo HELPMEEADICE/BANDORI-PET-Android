@@ -4,16 +4,20 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JIntArray, JObject, JObjectArray, JString};
+use jni::objects::{JByteArray, JIntArray, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jstring};
 
 use crate::renderer::RendererHandle;
 use crate::resources::normalize_resource_path;
 
 static RENDERERS: OnceLock<Mutex<HashMap<jlong, Arc<RendererHandle>>>> = OnceLock::new();
+type ModelResources = HashMap<String, Vec<u8>>;
+static MODEL_RESOURCES: LazyLock<Mutex<HashMap<jlong, ModelResources>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -70,50 +74,117 @@ fn java_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<String, Stri
         .map_err(|error| format!("读取 Java 字符串失败: {error}"))
 }
 
-fn collect_resources(
+fn read_resource(
     env: &mut JNIEnv<'_>,
-    resource_paths: &JObjectArray<'_>,
-    resource_bytes: &JObjectArray<'_>,
-) -> Result<HashMap<String, Vec<u8>>, String> {
-    let mut resources = HashMap::new();
-    if resource_paths.is_null() || resource_bytes.is_null() {
-        return Ok(resources);
-    }
-
-    let path_count = env
-        .get_array_length(resource_paths)
-        .map_err(|error| format!("读取资源路径数组失败: {error}"))?;
-    let byte_count = env
-        .get_array_length(resource_bytes)
-        .map_err(|error| format!("读取资源数据数组失败: {error}"))?;
-    for index in 0..path_count.min(byte_count) {
-        let path_object = env
-            .get_object_array_element(resource_paths, index)
-            .map_err(|error| format!("读取资源路径失败: {error}"))?;
-        let bytes_object = env
-            .get_object_array_element(resource_bytes, index)
-            .map_err(|error| format!("读取资源数据失败: {error}"))?;
-        if path_object.is_null() || bytes_object.is_null() {
-            if !path_object.is_null() {
-                let _ = env.delete_local_ref(path_object);
-            }
-            if !bytes_object.is_null() {
-                let _ = env.delete_local_ref(bytes_object);
-            }
-            continue;
+    input: &JObject<'_>,
+    scratch: &JByteArray<'_>,
+    size: usize,
+) -> Result<Vec<u8>, String> {
+    let chunk_size = env
+        .get_array_length(scratch)
+        .map_err(|error| error.to_string())? as usize;
+    let input_class = env
+        .get_object_class(input)
+        .map_err(|error| error.to_string())?;
+    let read_chunk = env
+        .get_method_id(input_class, "readChunk", "(I)I")
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|error| error.to_string())?;
+    bytes.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        let count = (size - offset).min(chunk_size) as jint;
+        // The method ID belongs to this live reader and takes and returns one jint.
+        // A Java exception (including cancellation) stays pending across the JNI return.
+        let read = unsafe {
+            env.call_method_unchecked(
+                input,
+                read_chunk,
+                ReturnType::Primitive(Primitive::Int),
+                &[JValue::Int(count).as_jni()],
+            )
         }
-
-        let path_string = JString::from(path_object);
-        let byte_array = JByteArray::from(bytes_object);
-        let path = java_string(env, &path_string)?;
-        let bytes = env
-            .convert_byte_array(&byte_array)
-            .map_err(|error| format!("复制资源数据失败: {error}"))?;
-        resources.insert(normalize_resource_path(&path), bytes);
-        let _ = env.delete_local_ref(JObject::from(path_string));
-        let _ = env.delete_local_ref(JObject::from(byte_array));
+        .and_then(|value| value.i())
+        .map_err(|error| error.to_string())?;
+        if read <= 0 || read > count {
+            return Err("模型资源数据提前结束".into());
+        }
+        let end = offset + read as usize;
+        env.get_byte_array_region(
+            scratch,
+            0,
+            bytemuck::cast_slice_mut(&mut bytes[offset..end]),
+        )
+        .map_err(|error| error.to_string())?;
+        offset = end;
     }
-    Ok(resources)
+    Ok(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_createModelResources(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) -> jlong {
+    jni_catch(0, || {
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        if handle <= 0 {
+            return 0;
+        }
+        lock_unpoisoned(&MODEL_RESOURCES).insert(handle, ModelResources::new());
+        handle
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_readModelResource(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    path: JString<'_>,
+    size: jint,
+    scratch: JByteArray<'_>,
+    input: JObject<'_>,
+) -> jboolean {
+    jni_catch(JNI_FALSE, || {
+        let Ok(size) = usize::try_from(size) else {
+            return JNI_FALSE;
+        };
+        let result = java_string(&mut env, &path).and_then(|path| {
+            read_resource(&mut env, &input, &scratch, size).map(|data| (path, data))
+        });
+        match result {
+            Ok((path, data)) => {
+                let mut resources = lock_unpoisoned(&MODEL_RESOURCES);
+                let Some(files) = resources.get_mut(&handle) else {
+                    return JNI_FALSE;
+                };
+                files.insert(normalize_resource_path(&path), data);
+                JNI_TRUE
+            }
+            Err(error) => {
+                if !env.exception_check().unwrap_or(true) {
+                    ffi::log_error(&error);
+                }
+                JNI_FALSE
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_releaseModelResources(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+) {
+    jni_catch((), || {
+        let resources = lock_unpoisoned(&MODEL_RESOURCES).remove(&handle);
+        drop(resources);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -178,8 +249,7 @@ pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_loadModel(
     _this: JObject<'_>,
     handle: jlong,
     model_path: JString<'_>,
-    resource_paths: JObjectArray<'_>,
-    resource_bytes: JObjectArray<'_>,
+    resources_handle: jlong,
 ) -> jboolean {
     jni_catch(JNI_FALSE, || {
         let Some(renderer) = renderer(handle) else {
@@ -192,12 +262,8 @@ pub extern "system" fn Java_com_bandori_pet_live2d_NativeLive2D_loadModel(
                 return JNI_FALSE;
             }
         };
-        let resources = match collect_resources(&mut env, &resource_paths, &resource_bytes) {
-            Ok(resources) => resources,
-            Err(error) => {
-                renderer.set_error(error);
-                return JNI_FALSE;
-            }
+        let Some(resources) = lock_unpoisoned(&MODEL_RESOURCES).remove(&resources_handle) else {
+            return JNI_FALSE;
         };
         renderer.load_model(model_path, resources);
         JNI_TRUE

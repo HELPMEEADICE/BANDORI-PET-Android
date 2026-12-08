@@ -5,7 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.Surface
+import androidx.annotation.Keep
 import com.bandori.pet.I18n
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStream
 import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,7 +30,16 @@ object NativeLive2D {
         renderScale: Float,
     ): Long
     external fun resize(handle: Long, width: Int, height: Int)
-    external fun loadModel(handle: Long, modelPath: String, resourcePaths: Array<String>, resourceBytes: Array<ByteArray>): Boolean
+    private external fun createModelResources(): Long
+    private external fun readModelResource(
+        resources: Long,
+        path: String,
+        size: Int,
+        scratch: ByteArray,
+        input: ModelResourceInput,
+    ): Boolean
+    private external fun loadModel(handle: Long, modelPath: String, resources: Long): Boolean
+    private external fun releaseModelResources(resources: Long)
     external fun setRenderOptions(handle: Long, fpsLimit: Int, vsyncEnabled: Boolean)
     external fun setPaused(handle: Long, paused: Boolean)
     external fun setRenderScale(handle: Long, scale: Float)
@@ -49,6 +62,34 @@ object NativeLive2D {
     external fun setLipSync(handle: Long, open: Float, form: Float)
     external fun lastError(handle: Long): String
     external fun destroy(handle: Long)
+
+    internal class ModelResources : Closeable {
+        private val handle = createModelResources().also { check(it != 0L) }
+
+        fun read(path: String, input: InputStream, size: Long, scratch: ByteArray, checkActive: () -> Unit) {
+            require(size in 0..Int.MAX_VALUE.toLong()) { "Invalid asset size: $size" }
+            checkActive()
+            if (!readModelResource(handle, path, size.toInt(), scratch, ModelResourceInput(input, scratch, checkActive))) {
+                throw IOException("Could not read model resource: $path")
+            }
+        }
+
+        fun submit(renderer: Long, modelPath: String): Boolean = loadModel(renderer, modelPath, handle)
+
+        override fun close() = releaseModelResources(handle)
+    }
+
+    private class ModelResourceInput(
+        private val input: InputStream,
+        private val scratch: ByteArray,
+        private val checkActive: () -> Unit,
+    ) {
+        @Keep
+        fun readChunk(count: Int): Int {
+            checkActive()
+            return input.read(scratch, 0, count)
+        }
+    }
 
     suspend fun loadBackground(context: Context, uri: String?): BackgroundPixels? {
         if (uri.isNullOrBlank()) return null

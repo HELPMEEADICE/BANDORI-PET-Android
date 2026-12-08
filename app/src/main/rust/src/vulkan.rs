@@ -336,15 +336,22 @@ impl Painter {
         if uvs.is_empty() {
             uvs.push([0.0; 2]);
         }
+        let mut material_data = vec![Material::zeroed(); meshes.len()];
+        material_data.push(Material::WHITE);
         Ok(Model {
             textures,
             meshes: ranges,
             indices: buffer(&self.device, "Model indices", &indices, BufferUsages::INDEX),
             positions: writable_buffer("Model positions", position_bytes),
             uvs: buffer(&self.device, "Model UVs", &uvs, BufferUsages::VERTEX),
-            materials: writable_buffer("Model materials", material_bytes),
-            position_data: Vec::with_capacity(vertex_count),
-            material_data: Vec::with_capacity(meshes.len() + 1),
+            materials: buffer(
+                &self.device,
+                "Model materials",
+                &material_data,
+                BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            ),
+            position_data: vec![[0.0; 2]; vertex_count],
+            material_data,
             order: DrawOrder::default(),
             mask: None,
         })
@@ -362,8 +369,8 @@ impl Painter {
             .create_command_encoder(&CommandEncoderDescriptor::default());
         self.prepare_overlays(size, fps);
         let model = if let Some((model, meshes, transform)) = model {
-            model.update(&self.queue, meshes, transform)?;
             model.order.update(meshes);
+            model.update(&self.queue, meshes, transform)?;
             (!model.order.visible.is_empty()).then_some((model, meshes))
         } else {
             None
@@ -461,9 +468,14 @@ impl Painter {
     ) {
         let mut remaining = model.order.visible.as_slice();
         let mut first_color_pass = true;
-        // Keep each color pass open until a different set of masks is needed.
-        while let Some(&first) = remaining.first() {
-            let masks = meshes[first].masks();
+        // Leading unmasked meshes can share the first masked color pass. This
+        // preserves draw order without an extra surface store/load on tiled GPUs.
+        let mut masks = remaining
+            .iter()
+            .map(|&index| meshes[index].masks())
+            .find(|masks| !masks.is_empty())
+            .unwrap_or_default();
+        while !remaining.is_empty() {
             let end = remaining
                 .iter()
                 .position(|&i| !meshes[i].masks().is_empty() && meshes[i].masks() != masks)
@@ -514,6 +526,9 @@ impl Painter {
             if remaining.is_empty() {
                 self.draw_fps(&mut pass, show_fps);
             }
+            masks = remaining
+                .first()
+                .map_or(&[], |&index| meshes[index].masks());
         }
     }
 
@@ -551,18 +566,33 @@ impl Model {
         if meshes.len() != self.meshes.len() {
             return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
         }
-        self.position_data.clear();
-        self.material_data.clear();
-        for (mesh, range) in meshes.iter().zip(&self.meshes) {
-            if mesh.vertices().len() != range.vertex_count {
-                return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
-            }
-            self.position_data
-                .extend(mesh.vertices().iter().map(|vertex| {
+        if meshes
+            .iter()
+            .zip(&self.meshes)
+            .any(|(mesh, range)| mesh.vertices().len() != range.vertex_count)
+        {
+            return Err("动画更新改变了 Vulkan 模型网格的拓扑".into());
+        }
+        let mut positions = self.position_data.len()..0;
+        let mut materials = meshes.len()..0;
+        for (index, (mesh, range)) in meshes.iter().zip(&self.meshes).enumerate() {
+            if self.order.needed[index] && range.vertex_count > 0 {
+                let start = range.base_vertex as usize;
+                let end = start + range.vertex_count;
+                for (position, vertex) in self.position_data[start..end]
+                    .iter_mut()
+                    .zip(mesh.vertices())
+                {
                     let [x, y] = vertex.position();
-                    [x * sx + tx, y * sy + ty]
-                }));
-            self.material_data.push(Material {
+                    *position = [x * sx + tx, y * sy + ty];
+                }
+                positions.start = positions.start.min(start);
+                positions.end = end;
+            }
+        }
+        for &index in &self.order.visible {
+            let mesh = &meshes[index];
+            let material = Material {
                 multiply: mesh.multiply_color(),
                 opacity: mesh.opacity(),
                 screen: mesh.screen_color(),
@@ -573,13 +603,27 @@ impl Model {
                 } else {
                     1
                 },
-            });
+            };
+            if bytemuck::bytes_of(&self.material_data[index]) != bytemuck::bytes_of(&material) {
+                self.material_data[index] = material;
+                materials.start = materials.start.min(index);
+                materials.end = materials.end.max(index + 1);
+            }
         }
-        self.material_data.push(Material::WHITE);
-        if !self.position_data.is_empty() {
-            queue.write_buffer(&self.positions, 0, cast_slice(&self.position_data));
+        if !positions.is_empty() {
+            queue.write_buffer(
+                &self.positions,
+                (positions.start * size_of::<[f32; 2]>()) as u64,
+                cast_slice(&self.position_data[positions]),
+            );
         }
-        queue.write_buffer(&self.materials, 0, cast_slice(&self.material_data));
+        if !materials.is_empty() {
+            queue.write_buffer(
+                &self.materials,
+                (materials.start * size_of::<Material>()) as u64,
+                cast_slice(&self.material_data[materials]),
+            );
+        }
         Ok(())
     }
 
@@ -868,6 +912,37 @@ mod tests {
             .unwrap();
         let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
         near(pixel(&rgba, 64, 32, 32), [192, 0, 0, 192]);
+
+        // A hidden mask source must be uploaded when its consumer becomes
+        // visible. A leading unmasked mesh still blends underneath that consumer.
+        let mut meshes = [
+            quad(0, 0, 0.0, 0.0, vec![]),
+            quad(1, 0, 1.0, 1.0, vec![]),
+            quad(2, 0, 0.0, 2.0, vec![0]),
+        ];
+        let mut model = painter
+            .load_model(
+                [
+                    DecodedTexture::new(1, 1, vec![255, 255, 255, 128]),
+                    DecodedTexture::new(1, 1, vec![0, 0, 255, 255]),
+                    DecodedTexture::new(1, 1, vec![255, 0, 0, 255]),
+                ]
+                .into_iter()
+                .map(|texture| Ok(texture.into())),
+                &meshes,
+            )
+            .unwrap();
+        for (opacity, expected) in [
+            (0.0, [0, 0, 255, 255]),
+            (1.0, [128, 0, 127, 255]),
+            (0.5, [64, 0, 191, 255]),
+            (0.5, [64, 0, 191, 255]),
+        ] {
+            meshes[2] = quad(2, 0, opacity, 2.0, vec![0]);
+            let rgba = render_pixels(&mut painter, [64, 64], Some((&mut model, &meshes)), None);
+            near(pixel(&rgba, 64, 32, 32), expected);
+        }
+
         let meshes = [quad(0, 0, 1.0, 0.0, vec![])];
         let mut model = painter
             .load_model(std::iter::once(Ok(striped_texture())), &meshes)
