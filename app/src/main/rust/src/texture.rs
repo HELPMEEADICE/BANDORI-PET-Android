@@ -64,21 +64,14 @@ impl UploadTexture {
         let mut probe = decoder(&mut input);
         let info = probe.read_header_info().map_err(|error| failure(&error))?;
         let (width, height) = (info.width, info.height);
-        let direct = !info.interlaced
-            && info.color_type == png::ColorType::Rgba
-            && info.bit_depth == png::BitDepth::Eight;
+        let streamable = !info.interlaced && info.bit_depth != png::BitDepth::Sixteen;
         drop(probe);
         input.rewind().map_err(|error| failure(&error))?;
-        if !direct {
+        if !streamable {
             return decode_full(input)
                 .map(Self::from)
                 .map_err(|error| failure(&error));
         }
-        // Preserve ImageReader::decode's full-output limit even though the
-        // streaming path only needs a fraction of that memory.
-        Limits::default()
-            .reserve_buffer(width, height, image::ColorType::Rgba8)
-            .map_err(|error| failure(&error))?;
         Ok(Self {
             width,
             height,
@@ -120,8 +113,7 @@ impl UploadTexture {
         }
         if info.animation_control.is_some()
             || info.interlaced
-            || info.color_type != png::ColorType::Rgba
-            || info.bit_depth != png::BitDepth::Eight
+            || info.bit_depth == png::BitDepth::Sixteen
         {
             drop(reader);
             input.rewind().map_err(|error| failure(&error))?;
@@ -132,8 +124,19 @@ impl UploadTexture {
             return upload(0, self.height, texture.rgba());
         }
 
-        let row_bytes = reader
-            .output_line_size(self.width)
+        let color = match reader.output_color_type() {
+            (png::ColorType::Grayscale, png::BitDepth::Eight) => image::ColorType::L8,
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => image::ColorType::La8,
+            (png::ColorType::Rgb, png::BitDepth::Eight) => image::ColorType::Rgb8,
+            (png::ColorType::Rgba, png::BitDepth::Eight) => image::ColorType::Rgba8,
+            _ => return Err(format!("解码 {path} 失败: 不支持的 PNG 颜色格式")),
+        };
+        // Match the full decoder's limit before the channel conversion.
+        Limits::default()
+            .reserve_buffer(self.width, self.height, color)
+            .map_err(|error| failure(&error))?;
+        let row_bytes = (self.width as usize)
+            .checked_mul(4)
             .ok_or_else(|| format!("解码 {path} 失败: 无效的行宽"))?;
         // Bound both transient memory and the number of driver calls. A single
         // very wide row is always transferred intact.
@@ -151,6 +154,7 @@ impl UploadTexture {
                 {
                     return Err(format!("解码 {path} 失败: 贴图数据提前结束"));
                 }
+                expand_row_to_rgba(row, color);
             }
             upload(y, count, data)?;
             y += count;
@@ -176,6 +180,33 @@ impl UploadTexture {
             Ok(())
         })?;
         Ok(DecodedTexture::new(width, height, rgba))
+    }
+}
+
+fn expand_row_to_rgba(row: &mut [u8], color: image::ColorType) {
+    let width = row.len() / 4;
+    // The decoder starts at the left of each row. Expand from right to left so
+    // the upload keeps its packed RGBA layout without a second buffer.
+    match color {
+        image::ColorType::L8 => {
+            for x in (0..width).rev() {
+                let gray = row[x];
+                row[4 * x..][..4].copy_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        image::ColorType::La8 => {
+            for x in (0..width).rev() {
+                let [gray, alpha] = [row[2 * x], row[2 * x + 1]];
+                row[4 * x..][..4].copy_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        image::ColorType::Rgb8 => {
+            for x in (0..width).rev() {
+                let [r, g, b] = [row[3 * x], row[3 * x + 1], row[3 * x + 2]];
+                row[4 * x..][..4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -216,11 +247,45 @@ mod tests {
     }
 
     #[test]
-    fn rgb_png_keeps_the_full_decoder_conversion() {
-        let png = encoded(2, 1, ExtendedColorType::Rgb8, &[1, 2, 3, 12, 13, 14]);
-        let texture = UploadTexture::png("rgb".into(), Cursor::new(png)).unwrap();
-        let rgba = texture.into_decoded().unwrap();
-        assert_eq!(rgba.rgba(), &[1, 2, 3, 255, 12, 13, 14, 255]);
+    fn non_rgba_pngs_stream_the_same_pixels_as_the_full_decoder() {
+        let (width, height) = (17, 259);
+        let mut indexed = Vec::new();
+        let mut encoder = png::Encoder::new(&mut indexed, width, height);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Four);
+        encoder.set_palette(vec![19, 4, 53, 11, 55, 23, 121, 70, 14]);
+        encoder.set_trns(vec![0, 111]);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![0x12; width.div_ceil(2) as usize * height as usize])
+            .unwrap();
+        let others = [
+            (ExtendedColorType::Rgb8, 3),
+            (ExtendedColorType::L8, 1),
+            (ExtendedColorType::La8, 2),
+        ]
+        .map(|(color, channels)| {
+            let bytes: Vec<_> = (0..width * height * channels)
+                .map(|index| (index * 17) as u8)
+                .collect();
+            encoded(width, height, color, &bytes)
+        });
+        for png in others.into_iter().chain([indexed]) {
+            let reference = decode_full(Cursor::new(&png)).unwrap();
+            let texture = UploadTexture::png("atlas".into(), Cursor::new(png)).unwrap();
+            let mut spans = Vec::new();
+            texture
+                .write_strips(|y, count, data| {
+                    let first = (y * width * 4) as usize;
+                    let end = ((y + count) * width * 4) as usize;
+                    assert_eq!(data, &reference.rgba()[first..end]);
+                    spans.push((y, count));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(spans, [(0, 128), (128, 128), (256, 3)]);
+        }
     }
 
     #[test]

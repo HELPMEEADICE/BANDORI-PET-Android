@@ -55,7 +55,57 @@ struct MeshRange {
     index_count: i32,
     vertex_count: usize,
     position_offset: usize,
-    needed: bool,
+}
+
+struct DrawState {
+    texture: u32,
+    mask: u32,
+    mode: i32,
+    blend: Option<Moc3DrawableBlendMode>,
+}
+
+impl DrawState {
+    fn bind_mask(&mut self, texture: u32) {
+        if self.mask != texture {
+            unsafe {
+                ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
+                ffi::glBindTexture(ffi::GL_TEXTURE_2D, texture);
+                ffi::glActiveTexture(ffi::GL_TEXTURE0);
+            }
+            self.mask = texture;
+        }
+    }
+
+    fn set_blend(&mut self, blend: Moc3DrawableBlendMode) {
+        if self.blend == Some(blend) {
+            return;
+        }
+        let (src, dst, src_alpha, dst_alpha) = match blend {
+            Moc3DrawableBlendMode::Normal => (
+                ffi::GL_ONE,
+                ffi::GL_ONE_MINUS_SRC_ALPHA,
+                ffi::GL_ONE,
+                ffi::GL_ONE_MINUS_SRC_ALPHA,
+            ),
+            Moc3DrawableBlendMode::Additive => {
+                (ffi::GL_ONE, ffi::GL_ONE, ffi::GL_ZERO, ffi::GL_ONE)
+            }
+            Moc3DrawableBlendMode::Multiplicative => (
+                ffi::GL_DST_COLOR,
+                ffi::GL_ONE_MINUS_SRC_ALPHA,
+                ffi::GL_ZERO,
+                ffi::GL_ONE,
+            ),
+            Moc3DrawableBlendMode::Screen => (
+                ffi::GL_ONE,
+                ffi::GL_ONE_MINUS_SRC_COLOR,
+                ffi::GL_ZERO,
+                ffi::GL_ONE,
+            ),
+        };
+        unsafe { ffi::glBlendFuncSeparate(src, dst, src_alpha, dst_alpha) };
+        self.blend = Some(blend);
+    }
 }
 
 pub struct ModelRenderer {
@@ -197,7 +247,6 @@ impl ModelRenderer {
                 index_count: mesh.indices().len() as i32,
                 vertex_count: mesh.vertices().len(),
                 position_offset: 0,
-                needed: false,
             });
             uvs.extend(mesh.vertices().iter().map(|vertex| vertex.uv()));
             indices.extend_from_slice(mesh.indices());
@@ -264,13 +313,22 @@ impl ModelRenderer {
         Ok(())
     }
 
-    fn draw_mesh(&self, index: usize, mesh: &Moc3DrawableMesh, mask_mode: i32) {
+    fn draw_mesh(
+        &self,
+        state: &mut DrawState,
+        index: usize,
+        mesh: &Moc3DrawableMesh,
+        mask_mode: i32,
+    ) {
         let range = &self.ranges[index];
         if range.index_count == 0 {
             return;
         }
         unsafe {
-            ffi::glUniform1i(self.mode, mask_mode);
+            if state.mode != mask_mode {
+                ffi::glUniform1i(self.mode, mask_mode);
+                state.mode = mask_mode;
+            }
             if mask_mode != 3 {
                 let [r, g, b] = mesh.multiply_color();
                 let [sr, sg, sb] = mesh.screen_color();
@@ -278,11 +336,11 @@ impl ModelRenderer {
                 ffi::glUniform3f(self.multiply, r, g, b);
                 ffi::glUniform3f(self.screen, sr, sg, sb);
             }
-            ffi::glActiveTexture(ffi::GL_TEXTURE0);
-            ffi::glBindTexture(
-                ffi::GL_TEXTURE_2D,
-                self.textures[mesh.texture_index() as usize],
-            );
+            let texture = self.textures[mesh.texture_index() as usize];
+            if state.texture != texture {
+                ffi::glBindTexture(ffi::GL_TEXTURE_2D, texture);
+                state.texture = texture;
+            }
             ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, self.position_buffer);
             ffi::glVertexAttribPointer(
                 self.position as u32,
@@ -321,27 +379,21 @@ impl ModelRenderer {
             return Err("动画更新改变了 OpenGL ES 模型网格的拓扑".into());
         }
         self.order.update(meshes);
-        let mut needs_mask = false;
-        for &index in &self.order.visible {
-            self.ranges[index].needed = true;
-            for &mask in meshes[index].masks() {
-                needs_mask = true;
-                if let Some(range) = self.ranges.get_mut(mask as usize) {
-                    range.needed = true;
-                }
-            }
-        }
-        if needs_mask {
+        if self
+            .order
+            .visible
+            .iter()
+            .any(|&index| !meshes[index].masks().is_empty())
+        {
             self.ensure_mask(width, height)?;
         }
         // Both passes share a single upload of just the positions they reference.
         self.positions.clear();
-        for (mesh, range) in meshes.iter().zip(&mut self.ranges) {
-            if range.needed {
+        for (index, (mesh, range)) in meshes.iter().zip(&mut self.ranges).enumerate() {
+            if self.order.needed[index] {
                 if mesh.vertices().len() != range.vertex_count {
                     return Err("动画更新改变了 OpenGL ES 模型网格的拓扑".into());
                 }
-                range.needed = false;
                 range.position_offset = size_of_val(self.positions.as_slice());
                 self.positions
                     .extend(mesh.vertices().iter().map(|vertex| vertex.position()));
@@ -372,26 +424,32 @@ impl ModelRenderer {
             ffi::glEnableVertexAttribArray(self.uv as u32);
             ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
             ffi::glBindTexture(ffi::GL_TEXTURE_2D, self.white);
+            ffi::glActiveTexture(ffi::GL_TEXTURE0);
         }
+        let mut state = DrawState {
+            texture: 0,
+            mask: self.white,
+            mode: -1,
+            blend: None,
+        };
         let mut last_masks = &[][..];
         for &index in &self.order.visible {
             let mesh = &meshes[index];
             if !mesh.masks().is_empty() && mesh.masks() != last_masks {
+                // Never sample the texture currently attached for rendering.
+                state.bind_mask(self.white);
+                state.set_blend(Moc3DrawableBlendMode::Normal);
                 unsafe {
-                    // Never bind the texture currently attached for rendering.
-                    ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
-                    ffi::glBindTexture(ffi::GL_TEXTURE_2D, self.white);
                     ffi::glBindFramebuffer(ffi::GL_FRAMEBUFFER, self.framebuffer);
                     ffi::glViewport(0, 0, self.mask_size.0, self.mask_size.1);
                     ffi::glClearColor(0.0, 0.0, 0.0, 0.0);
                     ffi::glClear(ffi::GL_COLOR_BUFFER_BIT);
-                    ffi::glBlendFunc(ffi::GL_ONE, ffi::GL_ONE_MINUS_SRC_ALPHA);
                 }
                 for mask in mesh.masks() {
                     if let Some(mask_mesh) = meshes.get(*mask as usize) {
                         // As in Neocari's mask shader, the mask's texture alpha
                         // defines coverage independently of drawable opacity.
-                        self.draw_mesh(*mask as usize, mask_mesh, 3);
+                        self.draw_mesh(&mut state, *mask as usize, mask_mesh, 3);
                     }
                 }
                 unsafe {
@@ -400,41 +458,12 @@ impl ModelRenderer {
                 }
                 last_masks = mesh.masks();
             }
-            unsafe {
-                ffi::glActiveTexture(ffi::GL_TEXTURE0 + 1);
-                ffi::glBindTexture(
-                    ffi::GL_TEXTURE_2D,
-                    if mesh.masks().is_empty() {
-                        self.white
-                    } else {
-                        self.mask
-                    },
-                );
-                let (src, dst, src_alpha, dst_alpha) = match mesh.blend_mode() {
-                    Moc3DrawableBlendMode::Normal => (
-                        ffi::GL_ONE,
-                        ffi::GL_ONE_MINUS_SRC_ALPHA,
-                        ffi::GL_ONE,
-                        ffi::GL_ONE_MINUS_SRC_ALPHA,
-                    ),
-                    Moc3DrawableBlendMode::Additive => {
-                        (ffi::GL_ONE, ffi::GL_ONE, ffi::GL_ZERO, ffi::GL_ONE)
-                    }
-                    Moc3DrawableBlendMode::Multiplicative => (
-                        ffi::GL_DST_COLOR,
-                        ffi::GL_ONE_MINUS_SRC_ALPHA,
-                        ffi::GL_ZERO,
-                        ffi::GL_ONE,
-                    ),
-                    Moc3DrawableBlendMode::Screen => (
-                        ffi::GL_ONE,
-                        ffi::GL_ONE_MINUS_SRC_COLOR,
-                        ffi::GL_ZERO,
-                        ffi::GL_ONE,
-                    ),
-                };
-                ffi::glBlendFuncSeparate(src, dst, src_alpha, dst_alpha);
-            }
+            state.set_blend(mesh.blend_mode());
+            state.bind_mask(if mesh.masks().is_empty() {
+                self.white
+            } else {
+                self.mask
+            });
             let mode = if mesh.masks().is_empty() {
                 0
             } else if mesh.is_inverted_mask() {
@@ -442,14 +471,13 @@ impl ModelRenderer {
             } else {
                 1
             };
-            self.draw_mesh(index, mesh, mode);
+            self.draw_mesh(&mut state, index, mesh, mode);
         }
         unsafe {
             ffi::glDisableVertexAttribArray(self.position as u32);
             ffi::glDisableVertexAttribArray(self.uv as u32);
             ffi::glBindBuffer(ffi::GL_ARRAY_BUFFER, 0);
             ffi::glBindBuffer(ffi::GL_ELEMENT_ARRAY_BUFFER, 0);
-            ffi::glActiveTexture(ffi::GL_TEXTURE0);
         }
         check_error("绘制 Neocari 模型")
     }

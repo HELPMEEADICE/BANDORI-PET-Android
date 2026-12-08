@@ -7,6 +7,7 @@ pub struct DrawOrder {
     keys: Vec<(i32, i32)>,
     sorted: Vec<usize>,
     pub visible: Vec<usize>,
+    pub needed: Vec<bool>,
 }
 
 impl DrawOrder {
@@ -23,11 +24,20 @@ impl DrawOrder {
             self.sorted = draw_order_indices(&infos);
         }
         self.visible.clear();
-        self.visible
-            .extend(self.sorted.iter().copied().filter(|&index| {
-                let mesh = &meshes[index];
-                // is_enabled also requires nonempty vertices and indices.
-                mesh.is_enabled() && mesh.opacity() > 0.0
-            }));
+        self.needed.resize(meshes.len(), false);
+        self.needed.fill(false);
+        for &index in &self.sorted {
+            let mesh = &meshes[index];
+            // Mask sources can contribute even if hidden in the color pass.
+            if mesh.is_enabled() && mesh.opacity() > 0.0 {
+                self.visible.push(index);
+                self.needed[index] = true;
+                for &mask in mesh.masks() {
+                    if let Some(needed) = self.needed.get_mut(mask as usize) {
+                        *needed = true;
+                    }
+                }
+            }
+        }
     }
 }

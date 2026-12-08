@@ -176,40 +176,29 @@ class Live2DWallpaperService : WallpaperService() {
                     loadWallpaperBackgroundUri(applicationContext)
                 }
                 val background = NativeLive2D.loadBackground(applicationContext, wallpaperBackgroundUri)
-                val prepared = loadStep("Failed to prepare wallpaper model") {
-                    AssetSync.prepareModel(applicationContext, model.modelAssetPath)
-                } ?: return@launch
-                val activeSurface = surfaceHolderRef?.surface
-                if (
-                    !visible ||
-                    !surfaceReady ||
-                    activeSurface?.isValid != true
-                ) {
-                    return@launch
-                }
+                loadStep("Failed to prepare wallpaper model") {
+                    AssetSync.withPreparedModel(applicationContext, model.modelAssetPath) { prepared ->
+                        val activeSurface = surfaceHolderRef?.surface
+                        if (!visible || !surfaceReady || activeSurface?.isValid != true) return@withPreparedModel
 
-                val settings = RenderSettings.load(applicationContext)
-                handle = NativeLive2D.create(
-                    activeSurface,
-                    width,
-                    height,
-                    settings.fpsLimit,
-                    settings.vsyncEnabled,
-                    settings.renderResolution.scale,
-                )
-                if (handle == 0L) return@launch
-                NativeLive2D.setBackground(handle, background)
-                applyWallpaperTransform()
-                NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
-                val accepted = NativeLive2D.loadModel(
-                    handle,
-                    prepared.modelPath,
-                    prepared.resourcePaths,
-                    prepared.resourceBytes,
-                )
-                if (!accepted) {
-                    Log.e(TAG, NativeLive2D.lastError(handle))
-                    destroyHandle()
+                        val settings = RenderSettings.load(applicationContext)
+                        handle = NativeLive2D.create(
+                            activeSurface,
+                            width,
+                            height,
+                            settings.fpsLimit,
+                            settings.vsyncEnabled,
+                            settings.renderResolution.scale,
+                        )
+                        if (handle == 0L) return@withPreparedModel
+                        NativeLive2D.setBackground(handle, background)
+                        applyWallpaperTransform()
+                        NativeLive2D.setFpsDisplayEnabled(handle, settings.fpsDisplayEnabled)
+                        if (!prepared.loadInto(handle)) {
+                            Log.e(TAG, NativeLive2D.lastError(handle))
+                            destroyHandle()
+                        }
+                    }
                 }
             }
         }
